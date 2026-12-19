@@ -46,7 +46,7 @@ namespace DunePresentation.Packet
         /// <param name="handlerFactory">A factory that receives the <paramref name="serviceProvider"/> and returns the handler delegate.</param>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="handlerFactory"/> is null.</exception>
         /// <exception cref="InvalidOperationException">Thrown if <paramref name="packetId"/> is already registered.</exception>
-        public void RegisterHandler<T>(ushort packetId, System.IServiceProvider serviceProvider, Func<System.IServiceProvider, Action<T>> handlerFactory) where T : IPacket, new()
+        public void RegisterHandler<T>(ushort packetId, IServiceProvider serviceProvider, Func<IServiceProvider, Action<T>> handlerFactory) where T : IPacket, new()
         {
             if (handlerFactory == null)
                 throw new ArgumentNullException(nameof(handlerFactory));
@@ -75,8 +75,24 @@ namespace DunePresentation.Packet
         }
 
         /// <summary>
-        /// Removes a previously registered handler for the specified packet ID.
+        /// Removes the handler registered for a packet ID, so later packets of that type are
+        /// refused instead of dispatched.
         /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The lookup and the dispatch are two steps, so this takes effect from the next packet
+        /// that arrives after the removal, not from the middle of one: a packet whose handler was
+        /// already looked up runs to completion, and one that arrives afterwards resolves to no
+        /// handler at all. Nothing waits for the first to finish — a registry is not a lock, and
+        /// making it one would put a wait on the delivery path of every packet.
+        /// </para>
+        /// <para>
+        /// Intended for a module that stops existing while the connection keeps running. A peer
+        /// that simply wants to stop answering a type usually wants the handler to stay and
+        /// decide, because an unregistered type is a protocol violation to the remote end, not a
+        /// polite silence.
+        /// </para>
+        /// </remarks>
         /// <param name="packetId">The packet ID to unregister.</param>
         /// <returns><c>true</c> if the handler was found and removed; otherwise <c>false</c>.</returns>
         public bool UnregisterHandler(ushort packetId)

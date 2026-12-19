@@ -5,7 +5,6 @@ using System.Threading;
 using DuneSession.SocketConnectors.Interface;
 using DuneTransport.Transport;
 
-
 namespace DuneSession.SocketConnectors
 {
     /// <summary>
@@ -47,8 +46,8 @@ namespace DuneSession.SocketConnectors
     /// </remarks>
     public class ServerConnector : IServerConnector
     {
-        private readonly Socket socket;
-        private readonly SocketAsyncEventArgs acceptEventArgs;
+        private readonly Socket _socket;
+        private readonly SocketAsyncEventArgs _acceptEventArgs;
         private readonly int _listenBacklog;
         private readonly TransportOptions _options;
 
@@ -63,13 +62,13 @@ namespace DuneSession.SocketConnectors
         /// Readers: the IsListening property (== 1), the start (proceeds only
         /// from 0), the stop (enters only from 1), accept/ProcessAccept (gated
         /// on 1).</summary>
-        private volatile int isListening;
+        private volatile int _isListening;
         /// <summary>Dispose guard: 0 = active, 1 = disposed.</summary>
         private int _disposed;
 
         /// <summary>Accept state: 0 = idle, 1 = claimed (an accept start is running:
         /// between claiming and issuing — a transient with no blocking call inside),
-        /// 2 = armed or parked (in the kernel, or completed and not yet delivered).
+        /// 2 = armed in the kernel, or completed and awaiting delivery.
         /// The claim is a compare-and-set from idle, so a state-1 slot always has a
         /// live owning thread inside its window — the closes below hold for it, and
         /// the hold always resolves because that window holds no blocking call. A
@@ -77,7 +76,7 @@ namespace DuneSession.SocketConnectors
         /// may safely run over a state-2 accept, whose aborted completion settles
         /// through ProcessAccept's dead-listener path. Accessed only through
         /// Interlocked and Volatile.</summary>
-        private int acceptingState;
+        private int _acceptingState;
 
         /// <summary>Start-in-progress claim: 0 = idle, 1 = a start (bind/listen) is
         /// running. Starting is a check-then-act on a non-idempotent bind: two racing
@@ -88,17 +87,19 @@ namespace DuneSession.SocketConnectors
         /// (StopListening and Dispose) hold for a claimed start — a close must never
         /// outrun that window — and the hold always resolves because the window holds
         /// no blocking call. Accessed only through Interlocked and Volatile.</summary>
-        private int startingState;
+        private int _startingState;
 
         /// <inheritdoc />
-        public bool IsListening => isListening == 1;
+        public bool IsListening => _isListening == 1;
 
         /// <inheritdoc />
-        public bool IsAcceptPending => Volatile.Read(ref acceptingState) != 0;
+        public bool IsAcceptPending => Volatile.Read(ref _acceptingState) != 0;
 
         // Subscribers run on socket-completion threads and must not throw:
         // a throw escapes the completion callback and crashes the process.
+        /// <inheritdoc />
         public event Action<IConnection>? OnClientConnected;
+        /// <inheritdoc />
         public event Action<SocketError>? OnAcceptFailed;
 
         /// <summary>
@@ -113,10 +114,10 @@ namespace DuneSession.SocketConnectors
             _listenBacklog = listenBacklog;
             _options = options ?? new TransportOptions();
 
-            socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
 
-            acceptEventArgs = new SocketAsyncEventArgs();
-            acceptEventArgs.Completed += OnAcceptCompleted;
+            _acceptEventArgs = new SocketAsyncEventArgs();
+            _acceptEventArgs.Completed += OnAcceptCompleted;
         }
 
         /// <inheritdoc />
@@ -132,7 +133,7 @@ namespace DuneSession.SocketConnectors
             // re-binding it to a different endpoint, or closing it on a failure
             // while the state still said listening. A caller that loses the claim
             // returns without touching anything.
-            if (Interlocked.Exchange(ref startingState, 1) != 0)
+            if (Interlocked.Exchange(ref _startingState, 1) != 0)
             {
                 error = SocketError.SocketError;
                 return false;
@@ -149,7 +150,7 @@ namespace DuneSession.SocketConnectors
             // gives its issue. Both bails release the claim on the way out.
             if (Volatile.Read(ref _disposed) == 1)
             {
-                Interlocked.Exchange(ref startingState, 0);
+                Interlocked.Exchange(ref _startingState, 0);
                 error = SocketError.SocketError;
                 return false;
             }
@@ -161,9 +162,9 @@ namespace DuneSession.SocketConnectors
             // 0 under the claim guarantees a live socket: a stop or dispose that
             // commits while we hold the claim is held by its own hold, and one
             // that finished before the claim left the state at 2, not 0.
-            if (isListening != 0)
+            if (_isListening != 0)
             {
-                Interlocked.Exchange(ref startingState, 0);
+                Interlocked.Exchange(ref _startingState, 0);
                 error = SocketError.SocketError;
                 return false;
             }
@@ -182,18 +183,18 @@ namespace DuneSession.SocketConnectors
                 || port < 0 || port > 65535
                 || parsed.AddressFamily != AddressFamily.InterNetwork)
             {
-                Interlocked.Exchange(ref startingState, 0);
+                Interlocked.Exchange(ref _startingState, 0);
                 error = SocketError.InvalidArgument;
                 return false;
             }
 
-            IPEndPoint endPoint = new IPEndPoint(parsed!, port);
+            IPEndPoint endPoint = new IPEndPoint(parsed, port);
 
             try
             {
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
-                socket.Bind(endPoint);
-                socket.Listen(_listenBacklog);
+                _socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
+                _socket.Bind(endPoint);
+                _socket.Listen(_listenBacklog);
             }
             catch (SocketException ex)
             {
@@ -210,18 +211,30 @@ namespace DuneSession.SocketConnectors
                 // before the release: a retry that read "never started" would drive
                 // its bind into the closed socket and throw.
                 //
-                // Only SocketException can reach this catch: the endpoint is
-                // pre-validated (IPv4 literal, in-range port), and a closed socket
-                // is unreachable here — the state was 0 under the claim, and a
-                // stop or dispose that commits while we hold the claim is held by
-                // its own hold. Anything else escaping would be a protocol
-                // violation — better to fail loudly than mask it with a catch-all
-                // value.
-                try { socket.Close(); } catch { }
-                isListening = 2;
-                Interlocked.Exchange(ref startingState, 0);
+                // Only SocketException is expected here: the endpoint is pre-validated
+                // (IPv4 literal, in-range port), and a closed socket is unreachable — the
+                // state was 0 under the claim, and a stop or dispose that commits while we
+                // hold the claim is held by its own hold. Anything else is a protocol
+                // violation, so this reports the OS code it knows and lets the other kind
+                // through to the clause below, which settles the claim and rethrows rather
+                // than masking it with a catch-all value.
+                try { _socket.Close(); } catch { }
+                _isListening = 2;
+                Interlocked.Exchange(ref _startingState, 0);
                 error = ex.SocketErrorCode;
                 return false;
+            }
+            catch
+            {
+                // As in AcceptConnection: a start that leaves its claim held leaves every
+                // close holding for it forever. Close the socket (its state is unknown here,
+                // and an unstarted connector must not keep a binding alive), record the death
+                // rather than "never started" so no later start drives a bind into a closed
+                // socket, release the claim, and rethrow what the caller's own call produced.
+                try { _socket.Close(); } catch { }
+                _isListening = 2;
+                Interlocked.Exchange(ref _startingState, 0);
+                throw;
             }
 
             // Write the state first, then re-read the disposed mark — write-then-
@@ -232,18 +245,18 @@ namespace DuneSession.SocketConnectors
             // closed) and return. Re-reading before the write would let a Dispose
             // whose clear lands in between leave the state saying listening on a
             // closed socket — the stale state this ordering removes.
-            isListening = 1;
+            _isListening = 1;
             if (Volatile.Read(ref _disposed) == 1)
             {
                 // The racing dispose closes the socket — record the death (2),
                 // never 0: a "never started" reading on a closed socket is what
                 // lets a late start drive a bind into it.
-                isListening = 2;
-                Interlocked.Exchange(ref startingState, 0);
+                _isListening = 2;
+                Interlocked.Exchange(ref _startingState, 0);
                 error = SocketError.SocketError;
                 return false;
             }
-            Interlocked.Exchange(ref startingState, 0);
+            Interlocked.Exchange(ref _startingState, 0);
             error = SocketError.Success;
             return true;
         }
@@ -251,7 +264,7 @@ namespace DuneSession.SocketConnectors
         /// <inheritdoc />
         public void StopListening()
         {
-            if (isListening != 1)
+            if (_isListening != 1)
                 return;
 
             // Close protocol, owner side — with the hold before the state write,
@@ -280,10 +293,10 @@ namespace DuneSession.SocketConnectors
             // live socket, so a throw from a start that races a close is
             // unreachable.
             var spin = new SpinWait();
-            while (Volatile.Read(ref acceptingState) == 1 || Volatile.Read(ref startingState) == 1)
+            while (Volatile.Read(ref _acceptingState) == 1 || Volatile.Read(ref _startingState) == 1)
                 spin.SpinOnce();
-            isListening = 2;
-            try { socket.Close(); } catch { }
+            _isListening = 2;
+            try { _socket.Close(); } catch { }
         }
 
         /// <inheritdoc />
@@ -292,7 +305,7 @@ namespace DuneSession.SocketConnectors
             if (Volatile.Read(ref _disposed) == 1)
                 return;
 
-            if (isListening != 1)
+            if (_isListening != 1)
                 return;
 
             // Claim the accept slot with a compare-and-set from idle only: a losing
@@ -303,7 +316,7 @@ namespace DuneSession.SocketConnectors
             // window either — two callers could both read "not claimed" before
             // either sets the flag — and two starts on one event object would
             // throw.)
-            if (Interlocked.CompareExchange(ref acceptingState, 1, 0) != 0)
+            if (Interlocked.CompareExchange(ref _acceptingState, 1, 0) != 0)
                 return;
 
             // Mutual confirmation with the closes: StopListening and Dispose hold
@@ -314,24 +327,50 @@ namespace DuneSession.SocketConnectors
             // already ran, the listener is gone: settle without issuing and without
             // a report — the dead-listener completion takes the same silent orphan
             // path, so a stop is not an error.
-            if (Volatile.Read(ref _disposed) == 1 || isListening != 1)
+            if (Volatile.Read(ref _disposed) == 1 || _isListening != 1)
             {
-                Interlocked.Exchange(ref acceptingState, 0);
+                Interlocked.Exchange(ref _acceptingState, 0);
                 return;
             }
-
-            acceptEventArgs.AcceptSocket = null;
 
             bool pending;
             try
             {
-                pending = socket.AcceptAsync(acceptEventArgs);
+                _acceptEventArgs.AcceptSocket = null;
+                pending = _socket.AcceptAsync(_acceptEventArgs);
             }
             catch (SocketException ex)
             {
-                Interlocked.Exchange(ref acceptingState, 0);
+                Interlocked.Exchange(ref _acceptingState, 0);
                 FireAcceptFailedIfAlive(ex.SocketErrorCode);
                 return;
+            }
+            // isListening is declared volatile, so a plain read already carries the memory
+            // barrier; taking its address for Volatile.Read would be both redundant and a
+            // compiler warning. _disposed is an ordinary field, so that one does need it.
+            catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) == 1 || _isListening != 1)
+            {
+                // The listener's socket is gone: a close won the race against this issue.
+                // This is the same state the re-read above bails on — it simply arrived a
+                // few instructions later — so it gets the same answer: settle the claim and
+                // say nothing, because a stop is not an error and the application asked for
+                // no report about a listener it closed itself. Anything it was waiting on is
+                // already over: the accept never started.
+                Interlocked.Exchange(ref _acceptingState, 0);
+                return;
+            }
+            catch
+            {
+                // Any other escape leaves the slot CLAIMED with no owner inside its window,
+                // and a StopListening or Dispose holding for that claim spins with no bound
+                // and no timeout: the connector can never be closed. The socket call throws
+                // only SocketException, so this is unreachable by contract — which is exactly
+                // why a hung shutdown must not depend on that being true. Settle the claim
+                // first, then let the caller see what actually happened: this announces
+                // nothing, because the caller is the application's own thread and the
+                // exception is its own answer.
+                Interlocked.Exchange(ref _acceptingState, 0);
+                throw;
             }
 
             if (pending)
@@ -340,11 +379,11 @@ namespace DuneSession.SocketConnectors
                 // run over it (it aborts and settles through ProcessAccept). This
                 // transition is what releases any close that was holding for our
                 // claim.
-                Interlocked.Exchange(ref acceptingState, 2);
+                Interlocked.Exchange(ref _acceptingState, 2);
                 return;
             }
 
-            ProcessAccept(acceptEventArgs);
+            ProcessAccept(_acceptEventArgs);
         }
 
         private void OnAcceptCompleted(object? sender, SocketAsyncEventArgs e)
@@ -352,7 +391,12 @@ namespace DuneSession.SocketConnectors
             ProcessAccept(e);
         }
 
-        /// <summary>Fires <see cref="OnAcceptFailed"/> but never after <see cref="Dispose"/>. The subscriber must not throw.</summary>
+        /// <summary>
+        /// Fires <see cref="OnAcceptFailed"/> unless the disposal mark is already up: an accept
+        /// that failed because the listener was closed is not an error worth announcing to an
+        /// owner that has gone. A report already in the act of firing when the mark went up can
+        /// still reach its subscriber. The subscriber must not throw.
+        /// </summary>
         private void FireAcceptFailedIfAlive(SocketError error)
         {
             if (Volatile.Read(ref _disposed) == 1)
@@ -375,39 +419,74 @@ namespace DuneSession.SocketConnectors
         /// </remarks>
         private void ProcessAccept(SocketAsyncEventArgs e)
         {
-            if (Volatile.Read(ref _disposed) == 1 || isListening != 1)
+            if (Volatile.Read(ref _disposed) == 1 || _isListening != 1)
             {
                 // The listener is gone and nobody will take this socket.
-                Interlocked.Exchange(ref acceptingState, 0);
+                Interlocked.Exchange(ref _acceptingState, 0);
                 CloseOrphanedAccept(e);
                 return;
             }
 
             if (e.SocketError != SocketError.Success || e.AcceptSocket == null)
             {
-                Interlocked.Exchange(ref acceptingState, 0);
+                Interlocked.Exchange(ref _acceptingState, 0);
                 FireAcceptFailedIfAlive(e.SocketError);
                 return;
             }
 
-            // No subscriber means no owner: close the socket directly. No Connection
-            // was ever created on this path, so there is nothing else to dispose.
-            if (OnClientConnected == null)
-            {
-                Interlocked.Exchange(ref acceptingState, 0);
-                CloseOrphanedAccept(e);
-                return;
-            }
+            // One read of the subscriber slot, used for both the decision and the
+            // delivery. The field can be nulled at any moment by an owner detaching (the
+            // presentation layer's Dispose does exactly that), so reading it twice let the
+            // answer to "is there an owner?" and the act of handing the socket to that
+            // owner disagree — the call then threw a NullReferenceException on the
+            // socket-completion thread, where nothing above it can catch, and the process
+            // died. This file claims every other shared decision atomically; the hand-off
+            // is a shared decision too.
+            var taker = OnClientConnected;
 
             // The operation is complete and the socket is being handed off, so the
             // event object is free again: clear the state before the delivery fires,
             // both so a re-arm from inside the handler is not gated, and so the
             // dispose protocol can proceed while the application takes the connection.
-            Interlocked.Exchange(ref acceptingState, 0);
+            Interlocked.Exchange(ref _acceptingState, 0);
+
+            // No subscriber means no owner: close the socket directly. No Connection
+            // was ever created on this path, so there is nothing else to dispose.
+            if (taker == null)
+            {
+                CloseOrphanedAccept(e);
+                return;
+            }
+
             IConnection connection = new Connection(e.AcceptSocket, _options);
+
+            // The last look before the hand-off. The check at the top of this method is
+            // too early to be the one that matters: between it and this point the owner
+            // can have closed the listener, and announcing a fresh connection to an
+            // application that has already torn its listeners down hands it a socket
+            // whose teardown nobody scheduled. Wrapping is cheap here and this is the
+            // point where the answer is used, which is the only point where it can
+            // still be acted on.
+            //
+            // This is the tightest form the guarantee can take without making a close
+            // wait on application code, and the remainder is stated where it belongs:
+            // a hand-off that had already passed this line when the close raised its
+            // mark can still reach its subscriber after the close returned. What is
+            // guaranteed is the part that a close can actually control — one hand-off
+            // per accepted socket, and the socket closed by whoever does not take it,
+            // so an abandoned accept is never dropped unowned — and it is why the
+            // receiving side re-validates its own teardown before acting on a hand-off
+            // (PeerServer does exactly that).
+            if (Volatile.Read(ref _disposed) == 1 || _isListening != 1)
+            {
+                connection.Dispose();
+                return;
+            }
+
             // Contract: the subscriber must not throw; a throw escapes the completion
-            // callback and crashes the process.
-            OnClientConnected(connection);
+            // callback and crashes the process. Ownership of the connection transfers to
+            // the taker on this call — from here to the application's peer teardown.
+            taker(connection);
         }
 
         /// <summary>Closes an accepted socket that nobody owns, and detaches it from the event object.</summary>
@@ -418,6 +497,18 @@ namespace DuneSession.SocketConnectors
             accepted?.Dispose();
         }
 
+        /// <summary>
+        /// Ends the listener for good: this connector's socket is a single instance, so a
+        /// listener that stops can never listen again and the state says so (2, dead) rather
+        /// than "never started" — which is what stops a later start driving a bind into a
+        /// closed socket. An accepted socket that completed but was never delivered is left
+        /// to the caller: this reports the state, it does not drain on someone else's behalf.
+        /// </summary>
+        /// <remarks>
+        /// Follows the close protocol — mark dead, then hold for any start or accept that is
+        /// between claiming and issuing, then close, running over an in-flight accept whose
+        /// aborted completion settles through the dead-listener path. Idempotent.
+        /// </remarks>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
@@ -434,17 +525,17 @@ namespace DuneSession.SocketConnectors
             // always resolves — and a dispose that waited for a start guarantees
             // that start's bind ran on a live socket, so a throw from a start that
             // races a close is unreachable.
-            isListening = 2;
+            _isListening = 2;
             var spin = new SpinWait();
-            while (Volatile.Read(ref acceptingState) == 1 || Volatile.Read(ref startingState) == 1)
+            while (Volatile.Read(ref _acceptingState) == 1 || Volatile.Read(ref _startingState) == 1)
                 spin.SpinOnce();
-            Interlocked.Exchange(ref acceptingState, 0);
-            acceptEventArgs.Completed -= OnAcceptCompleted;
-            acceptEventArgs.Dispose();
+            Interlocked.Exchange(ref _acceptingState, 0);
+            _acceptEventArgs.Completed -= OnAcceptCompleted;
+            _acceptEventArgs.Dispose();
 
             // One unconditional close covers every start state: listening, never
             // started, failed start. Idempotent — a second close is a no-op.
-            try { socket.Close(); } catch { }
+            try { _socket.Close(); } catch { }
         }
     }
 }

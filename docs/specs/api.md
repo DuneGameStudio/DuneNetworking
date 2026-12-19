@@ -94,6 +94,8 @@ a default [`SegmentedBuffer`](#segmentedbuffer) each (256 bytes × 32 segments),
 | `IsDisposed`    | `bool` | `true` after `Dispose()` is called.                                                                                          |
 | `ReceiveArmed`  | `bool` | `true` while a `ReceiveAsync()` operation is in flight. Use this instead of tracking your own "receive armed" flag.          |
 | `SendArmed`     | `bool` | `true` while a `SendAsync()` operation is in flight. Use this instead of tracking your own "send armed" flag.                |
+| `IsContinuousReceive` | `bool` | `true` while this connection is in continuous receive mode (see `ReceiveContinuousAsync`). Reports the mode on record, not whether a read is armed: it is still `true` when the pump has stopped because the receive pool ran dry. |
+| `MaxPacketSize` | `int`  | The largest payload `SendAsync()` accepts on this connection: the smaller of the space one slot has left after the 2-byte length prefix, and the longest length those 2 bytes can describe (65,535). Above it `SendAsync()` declines with `PacketTooLarge`. Read this rather than deriving it from `TransportOptions`, which the code sizing a packet may not have chosen. |
 
 #### Methods
 
@@ -121,10 +123,12 @@ bool TryReserveSendPacket(out Segment segment)
 
 #### `SendAsync`
 
-Begins an asynchronous send. Prepends a 2-byte little-endian length header and initiates the socket send.
+Attempts a send. Prepends a 2-byte little-endian length header and initiates the socket send. **The
+attempt's synchronous answer comes back from the call**; the completion events carry only what could
+not be known on this thread.
 
 ```C#
-void SendAsync(Segment packet, int packetSize)
+TransportError SendAsync(Segment packet, int packetSize)
 ```
 
 | Parameter    | Type      | Description                                                   |
@@ -132,29 +136,45 @@ void SendAsync(Segment packet, int packetSize)
 | `packet`     | `Segment` | A segment obtained from `TryReserveSendPacket`.               |
 | `packetSize` | `int`     | The number of payload bytes to send (excluding the 2-byte header). |
 
+**Return value:** `TransportError.None` means the attempt was **accepted** — the transport took the
+segment, and the outcome arrives on `OnPacketSent` or `OnPacketSendFailed`. Any other value is a
+**decline**: nothing was sent, no event fires, and the segment is still yours to release.
+
 **Behavior:**
 
-* One send in flight at a time. If another send is pending, fires `OnPacketSendFailed` with `SendAlreadyPending`.
-* On success: segment is released by Transport, `OnPacketSent` fires.
-* On failure: segment ownership **transfers** to the subscriber via `OnPacketSendFailed`. The subscriber must retry with `SendAsync()` or call `Release()`.
-* Calling on a disposed or disconnected socket fires `OnPacketSendFailed` with `ObjectDisposed` / `SocketDisconnected`.
+* One send in flight at a time. A concurrent call is declined with `SendAlreadyPending` — it is not queued.
+* Declines (no event, caller keeps the segment): `ObjectDisposed`, `SocketDisconnected`,
+  `SendAlreadyPending`, `PacketTooLarge` (a payload above `MaxPacketSize`, checked before the
+  operation slot is claimed because the answer does not depend on the socket), `InvalidSegment`
+  (a segment from another pool), and `SocketError` observed while issuing.
+* Accepted then successful: the transport releases the segment and fires `OnPacketSent`.
+* Accepted then failed: the segment **returns to you** on `OnPacketSendFailed`, and you decide —
+  retry with the same segment or `Release()`.
+* A completion may run **on the calling thread** when the socket completes synchronously; the report
+  is the same either way.
 
-> **Retry contract:** When `OnPacketSendFailed` fires, the send slot is cleared and the transport
-> can accept a new `SendAsync()`. The application must not send a *different* packet until the
-> failed one is resolved — either retried or released. The library provides no ordering or queuing guarantees.
+> **Why declines are not events.** A decline is an answer to a call, on the thread that has to act on
+> it. Routing it through `OnPacketSendFailed` re-entered the caller's own failure handler from inside
+> the caller's own call, and lost the segment whenever nobody happened to be subscribed. This is the
+> same rule the connectors already follow ("no event fires for a declined start").
+
+> **Retry contract:** while a failure is unresolved the send slot is free, but you must not start a
+> *different* packet until the failed one is retried or released. The library provides no ordering or
+> queuing guarantees.
 
 **Example:**
 
 ```C#
 transport.OnPacketSendFailed += (t, seg, error) =>
 {
-    if (error == TransportError.SocketError)
-        t.SendAsync(seg, segSize);  // retry
-    else
-        seg.Release();               // terminal error, give up
+    // The attempt was accepted and then failed: the segment is ours again here.
+    if (wantToRetry(error)) t.SendAsync(seg, segSize);
+    else                    seg.Release();
 };
 
-transport.SendAsync(segment, size);
+var decline = transport.SendAsync(segment, size);
+if (decline != TransportError.None)
+    seg.Release();   // never left our hands; nobody else can free it
 ```
 
 ***
@@ -164,15 +184,51 @@ transport.SendAsync(segment, size);
 Begins an asynchronous receive. Arms the receive pipeline (header phase → payload phase → deliver).
 
 ```C#
-void ReceiveAsync()
+TransportError ReceiveAsync()
 ```
+
+**Return value:** `TransportError.None` means the receive is **armed**. Any other value is a
+**decline** — nothing was armed and no event fires: `ObjectDisposed`, `SocketDisconnected`,
+`ReceiveAlreadyPending`, or `PoolExhausted`. A decline is the caller's "wait and try again" or
+"this peer is gone" signal, and it is the only way those two arrive.
 
 **Behavior:**
 
-* One receive in flight at a time. If another receive is pending, fires `OnPacketReceiveFailed` with `ReceiveAlreadyPending`.
-* On success: fires `OnPacketReceived` with segment ownership transferred to the subscriber.
-* On failure: fires `OnPacketReceiveFailed`. No segment is passed — any rented segment has already been released.
-* Does **not** re-arm after completion. The application must call `ReceiveAsync()` again.
+* One receive in flight at a time; a concurrent arm is declined with `ReceiveAlreadyPending`.
+* On delivery: fires `OnPacketReceived` with segment ownership transferred to the subscriber. With **no
+  subscriber** the transport releases the segment itself — a packet nobody will read goes back to the pool
+  instead of leaking a slot forever.
+* When an **armed** receive ends in failure: fires `OnPacketReceiveFailed`. No segment is passed — any
+  rented segment was already released by the transport, which owned it.
+* Does **not** re-arm after completion. The application must call `ReceiveAsync()` again — and
+  re-arming from inside `OnPacketReceived` is the intended pattern. It answers synchronously, exactly
+  as an arm made anywhere else does (an exhausted pool refuses *this* call, it does not arrive later as
+  an event), while the socket call itself is carried by the loop that is already delivering. That split
+  is what keeps the stack flat: a completion whose data is already available runs on the frame that
+  issued it, so a callback that re-entered the socket directly nested a frame per delivered packet and
+  a peer with a full queue aborted the process after roughly 8,000 back-to-back deliveries.
+  `InlineCompletionSoakTests` holds the line; `SendAsync` has the same guarantee for a sender that
+  issues the next packet from `OnPacketSent`.
+* A re-arm is therefore a **claim held across application code**, and that is the only claim a close
+  is allowed to run over: closing or disposing the connection from inside `OnPacketReceived` (or
+  `OnPacketSent`) is normal — a packet that ends the connection ends it — and a close that held for
+  this claim would be that handler waiting for itself, forever. The read or packet the callback asked
+  for is then **refused rather than lost**: it is reported once, on the channel that owns it, with the
+  segment returned where there is a segment to return (`OnPacketSendFailed`), so nothing the callback
+  was promised has to be taken back.
+
+**Example:**
+
+```C#
+transport.OnPacketReceived += (t, seg) =>
+{
+    // process seg.Memory.Span
+    seg.Release();
+    var decline = t.ReceiveAsync();          // re-arm
+    if (decline == TransportError.PoolExhausted || decline == TransportError.ReceiveAlreadyPending)
+        ScheduleRetry();                     // nothing is in flight; nobody else will re-arm us
+};
+```
 
 **Example:**
 
@@ -187,16 +243,76 @@ transport.OnPacketReceived += (t, seg) =>
 transport.ReceiveAsync();  // initial arm
 ```
 
+#### `ReceiveContinuousAsync` / `StopContinuousReceive`
+
+Puts the connection in **continuous receive mode**: the transport re-arms itself after each delivery,
+so one call keeps packets coming instead of one call per packet.
+
+```C#
+TransportError ReceiveContinuousAsync()
+bool StopContinuousReceive()
+```
+
+**Return values:** `ReceiveContinuousAsync` answers exactly like `ReceiveAsync` — `None` means the
+mode is on and a read is armed; anything else is a decline that armed nothing, fired no event, and
+left the mode as it found it (off if this call is what would have turned it on, still on if it was on
+already and this was only an extra arm that could not be honoured). `StopContinuousReceive` returns
+`true` if the mode was on and is now off, `false` if it was already off.
+
+**What the mode does not change** — all four of these have their own test, because a pump that broke
+any one of them would still deliver packets and look healthy:
+
+* **The stack stays flat.** The pump runs on the frame that has been delivering since the burst
+  started, exactly like a callback that re-arms itself: 50,000 back-to-back frames on one arm are
+  delivered at depth 1. A pump written as a call to itself would walk the stack down the way the
+  naive re-arm used to.
+* **Backpressure is still the subscriber's.** Every delivered packet holds a pool slot until the
+  subscriber releases it, so a subscriber that falls behind fills the receive pool and the pump stops
+  there — with **one** `OnPacketReceiveFailed(PoolExhausted)`, then silence. It does not poll, retry
+  or spin for a slot. Release what you hold and call `ReceiveAsync()` (or this again) to resume; the
+  mode stays in force, so that one read restarts the pumping.
+* **A close still ends everything.** The pump owns no state a close waits on that only the pump can
+  clear: from the outside it is the same claim / in-kernel / settled sequence a re-arming subscriber
+  produces, so `Dispose` from inside `OnPacketReceived` returns and every slot the transport still
+  leased goes back to its pool.
+* **An explicit arm and the pump cannot both own the next read, and neither one blocks the other.**
+  A re-arm made from inside the delivery callback is honoured first and the pump stands down for that
+  packet (so a handler written before this mode existed keeps working on top of it). An arm made from
+  anywhere else competes for the one slot: whichever wins gets the packet, the other is declined with
+  `ReceiveAlreadyPending`, and the pump — having lost its claim — withdraws the mode, because a
+  reader that asks for the next packet by hand has taken the connection back. `StopContinuousReceive`
+  is the deliberate way to end it, and it takes effect after the packet in hand: a handler that
+  decides mid-packet that this peer has had enough keeps the packet it holds and reads nothing after.
+
+**Example:**
+
+```C#
+transport.OnPacketReceived += (t, seg) =>
+{
+    Handle(seg.Memory.Span);
+    seg.Release();                       // no re-arm here; the transport does it
+};
+
+var decline = transport.ReceiveContinuousAsync();
+if (decline != TransportError.None) HandleDecline(decline);
+
+transport.OnPacketReceiveFailed += (t, error) =>
+{
+    if (error == TransportError.PoolExhausted) _needToCatchUp = true;  // pump stopped; resume when drained
+    else if (IsFatal(error)) t.Dispose();
+};
+```
+
 #### Flow control (no application-level queue)
 
 There is no application-level queue or internal packet buffer — the **segment pools** are the buffering:
 
 * **The pools are a bounded buffer.** Each direction owns a pool (32 segments by default, configurable via `TransportOptions`). You can therefore stage multiple serialized packets ready to send, and multiple raw received `Segment`s ready to deserialize — up to one per free pool slot. This is not an app-level queue; it is the pre-allocated, zero-allocation buffer the whole design is built on.
-* **Send is single-flight and reject-not-queue.** Only one `SendAsync` can be in flight; a concurrent second call fails with `SendAlreadyPending` rather than being queued. The app drains its staged packets one at a time, gated on `OnPacketSent` / `SendArmed`. The library provides no ordering or queuing.
-* **Receive is single-flight, app-driven.** One `ReceiveAsync` delivers one complete packet; you re-arm per packet, and the raw `Segment`s can be staged in the pool before you deserialize them.
+* **Send is single-flight and reject-not-queue.** Only one `SendAsync` can be in flight; a concurrent second call is *declined* with `SendAlreadyPending` (returned, not announced) rather than being queued. The app drains its staged packets one at a time, gated on `OnPacketSent` / `SendArmed`. The library provides no ordering or queuing.
+* **Receive is single-flight, app-driven.** One `ReceiveAsync` delivers one complete packet; you re-arm per packet, and the raw `Segment`s can be staged in the pool before you deserialize them. `ReceiveContinuousAsync` moves that re-arm inside the transport — the same one packet at a time, the same pool-bounded buffering, one less call per packet.
 * **Where the backpressure actually is.** The OS socket buffer + the TCP window are the real backpressure, not the library. Re-arming per packet doubles as a natural, app-side throttle (the socket is only read as fast as you process). The pool size is the coarse upper bound — once exhausted you get `PoolExhausted` (reserve) / `SendAlreadyPending` (send), i.e. a "slow down or drop" signal rather than a smooth throttle.
 * **Zero-copy scope.** The packet serializes directly into the send segment (a pre-registered region), so there is no application-level copy between serialization and the socket call. The OS still performs the user→kernel copy into the socket buffer on a standard TCP send; true cross-socket zero-copy would require shared-memory / mmap, which this library does not use.
-* **Future option (not implemented):** a continuous / draining receive — keep a receive armed at all times and drain all currently-available packets into the pool in one pass — would remove the per-packet re-arm round-trip (lower latency and less CPU under bursts) at the cost of the natural-backpressure property above and a reconciliation with the teardown protocol. It is the natural next step *if* a bursty or bandwidth-heavy use case appears; it is not required for small, frequent, latency-sensitive traffic.
+* **The per-packet re-arm is optional; the backpressure is not.** [`ReceiveContinuousAsync`](#receivecontinuousasync--stopcontinuousreceive) removes the round-trip by letting the transport re-arm between packets. It deliberately does not drain the socket into every free slot or keep a read permanently armed: the pool stays the only buffer, a full pool still stops the reading and says so once, and the teardown protocol is untouched because the pump is the same claim sequence an application-driven loop produces. What it buys is the burst cost of one call per packet — nothing else changes.
 
 ***
 
@@ -244,14 +360,31 @@ enum TransportError
 
 | Value                   | Meaning                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------- |
-| `SocketError`           | OS-level socket failure (exception, or a bad `SocketError` in the SAEA completion). |
+| `SocketError`           | Socket failure that does **not** say the connection is gone: a local resource or permission problem, an operation the local stack interrupted, or a code the transport does not recognise. |
 | `PoolExhausted`         | Segment pool had no free segment.                                                   |
 | `ProtocolError`         | Peer sent a malformed frame (zero-length or oversized payload).                     |
-| `InvalidSegment`        | Caller passed a segment the send buffer cannot resolve.                             |
+| `InvalidSegment`        | The segment is not a slot of this transport's send pool.                          |
+| `PacketTooLarge`        | Payload longer than `MaxPacketSize` — declined, never truncated.                   |
 | `ObjectDisposed`        | Operation called on a disposed Transport.                                           |
-| `SocketDisconnected`    | FIN received, or the socket is no longer connected.                                 |
+| `SocketDisconnected`    | The connection is over: FIN received, or a socket error whose code says the connection died. |
 | `ReceiveAlreadyPending` | Reentrant `ReceiveAsync()` call.                                                    |
 | `SendAlreadyPending`    | Reentrant `SendAsync()` call.                                                        |
+
+**A socket error is reported as the thing it says.** One question decides which of the two socket
+codes an application gets: *does this operating-system code say the connection is gone?* A reset, an
+aborted connection, a host or network that stopped answering, a socket shut down from under the
+operation — each answers yes, and each is reported as `SocketDisconnected`, beside a graceful FIN.
+Everything else is `SocketError`.
+
+The transport marks the connection dead either way — a stream it cannot trust is not a stream — but
+it will not claim the peer went away when the operating system did not say so. The split matters
+because a reconnect policy is written against the first group and a bug report against the second:
+every socket failure used to arrive as `SocketError`, the peer's reset included, so the code for the
+ordinary death of a connection came from the one bucket that does not mention the connection dying.
+
+Note that `SocketException.SocketErrorCode` is a .NET error number, not the platform's (`10054` for
+a reset, where `NativeErrorCode` is the raw `104`); classifying on the wrong one silently classifies
+nothing.
 
 ***
 
@@ -272,15 +405,15 @@ interface ISegmentManager
 
 | Property     | Type      | Description                                                            |
 | ------------ | --------- | ---------------------------------------------------------------------- |
-| `segment`    | `Segment` | The rented segment. Set by `Serialize()`, released by `Deserialize()`. |
+| `Segment`    | `Segment` | The rented segment. Set by `Serialize()`, released by `Deserialize()`. |
 | `PacketSize` | `int`     | Total packet size in bytes (including the framing the implementor owns). |
 
 #### Abstract methods (implement in your packet)
 
 | Method          | Returns | Description |
 | --------------- | ------- | ----------- |
-| `OnSerialize()` | `bool`  | Writes the packet's own fields into `segment` and sets `PacketSize`. **Must not throw** — report failure by returning `false`. |
-| `OnDeserialize()` | `bool` | Reads the packet's own fields from `segment`. **Must not throw** — report failure by returning `false`. |
+| `OnSerialize()` | `bool`  | Writes the packet's own fields into `Segment` and sets `PacketSize`. **Must not throw** — report failure by returning `false`. |
+| `OnDeserialize()` | `bool` | Reads the packet's own fields from `Segment`. **Must not throw** — report failure by returning `false`. |
 
 #### Default methods (provided by the interface)
 
@@ -298,7 +431,7 @@ interface ISegmentManager
 > bytes are never copied. It follows that you cannot serialize a packet "offline" into an
 > arbitrary buffer — there is no buffer to write into until a transport's pool provides one. To
 > unit-test a packet's field serialization without a transport, drive `OnSerialize()` directly
-> against a mock `segment`.
+> against a mock `Segment`.
 
 **See also:** [`SerializeResult`](#serializeresult), [`DeserializeResult`](#deserializeresult), [`Segment`](#segment)
 
@@ -359,7 +492,19 @@ struct Segment
 
 ### `SegmentedBuffer`
 
-Fixed-size memory pool carved from a single contiguous array. Zero-allocation segment rental. Thread-safe.
+Fixed-size memory pool carved from a single contiguous array. Thread-safe.
+
+Rental is allocation-free and stays that way by test, not by inspection:
+`SegmentedBufferTests.ReservingAndReleasing_AllocatesNothing` measures 200,000 rentals against
+`GC.GetAllocatedBytesForCurrentThread`, and `EveryRental_CarriesThePoolsOneCallback` pins why — one
+release callback per pool, handed to every segment, rather than a fresh closed delegate per rental.
+What a pool costs is worth measuring rather than assuming, because the surprising half is that its
+per-slot bookkeeping (the free queue's nodes, the allocation-flag array) grows with slot **count**
+while the data array grows with slot **size**: at the default 256 × 32 a connection carries roughly
+20 KB managed, and a connection that needs large packets wants a larger `SegmentSize` and fewer
+slots, not more of both. Measure it on one connection per configuration —
+`GC.GetTotalAllocatedBytes` across a connect/accept pair, less the socket pair's own cost, in the
+same process as an idle control of the same duration.
 
 **Namespace:** `DuneTransport.BufferManager`
 
@@ -400,10 +545,30 @@ sealed class TransportOptions
 
 #### Properties
 
-| Property       | Type  | Default | Description                                                    |
-| -------------- | ----- | ------- | --------------------------------------------------------------- |
-| `SegmentSize`  | `int` | `256`   | Size of each segment in bytes. Larger values allow larger packets. |
-| `SegmentCount` | `int` | `32`    | Number of segments in each send and receive pool.              |
+| Property       | Type   | Default | Description                                                                       |
+| -------------- | ------ | ------- | ---------------------------------------------------------------------------------- |
+| `SegmentSize`  | `int`  | `256`   | Bytes per segment. Caps the packet the connection can carry, and must sit between 3 (length prefix plus one byte) and 65,537 (the longest length the prefix can name, plus the prefix). |
+| `SegmentCount` | `int`  | `32`    | Number of segments in each send and receive pool.                                  |
+| `NoDelay`      | `bool` | `true`  | Turns Nagle's algorithm off on every socket the transport carries. See below.       |
+
+**`NoDelay` is a latency decision, and the library makes it.** Nagle holds a small write until the
+previous one has been acknowledged, so a lone packet on an otherwise idle connection can wait for the
+peer's delayed acknowledgement — tens of milliseconds — before it leaves the NIC. This library batches
+nothing of its own and hands every packet straight to the socket, so leaving the platform default in
+place would have set that hold underneath an ultra-low-latency promise it was never reconciled with.
+The option is applied in both directions, on accepted and connected sockets alike, so a socket ends up
+where the options say rather than where its caller left it. Set it to `false` for a connection that
+streams one large message after another and would rather spend fewer packets than less time; the trade
+runs both ways, and switching Nagle off costs wire efficiency, not bytes.
+
+**Sizing is checked where it is configured.** Options that cannot describe a working connection — a
+slot too small to hold a frame, one large enough to hold a payload the 2-byte prefix cannot name, a
+non-positive count, or a `SegmentSize × SegmentCount` that will not fit one buffer — throw
+`ArgumentOutOfRangeException` from the `Transport` constructor instead of turning into a decline on
+every send. The upper bound is not tidiness: a bigger slot is big enough to hold a payload whose
+length has nowhere to go, and before the check existed such a packet was accepted, its length cast
+down to 16 bits, and delivered as a short frame full of a long packet's bytes with nothing reported on
+either side.
 
 > `TransportOptions` is how you enlarge the default pool. It is threaded through
 > `ClientConnector` / `ServerConnector` / `PeerClient` / `PeerServer` (and, for the lower layers,
@@ -635,9 +800,9 @@ new Peer(IConnection connection, PacketRegistry packetRegistry, IPacketEncryptor
 
 | Method                                                  | Returns                                        | Description                                                                                                                           |
 | ------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `SerializeAndEncrypt<T>(T packet)` where `T : IPacket` | `(Segment? Segment, PacketError Error)`       | Reserves a segment, serializes the packet's fields, writes the presentation header, and encrypts (if configured). On success returns the framed segment with `Error == 0`; on failure returns a `null` segment and the `PacketError` naming the step that failed. The segment is released internally on failure. |
-| `DecryptAndDeserialize(Segment segment)`                | `((IPacket Packet, Action<IPacket> Handler)? Result, PacketError Error)` | Decrypts (if configured), reads the packet ID, looks up the registry, deserializes, and releases the segment. On success returns the packet with its handler; on failure returns a `null` result and the `PacketError`. The segment is released in all cases. |
-| `Send(Segment segment, int packetSize)`                 | `void`                                         | Delegates to `Transport.SendAsync()`. |
+| `SerializeAndEncrypt<T>(T packet)` where `T : IPacket` | `(Segment? Segment, PacketError Error)`       | Reserves a segment, serializes the packet's fields, writes the presentation header, and encrypts (if configured). On success returns the framed segment with `Error == 0`; on failure returns a `null` segment and the `PacketError` naming the step that failed (`PoolExhausted`, `SerializationError`, `EncryptionFailed`). The segment is released internally on failure and nothing reaches the wire. |
+| `DecryptAndDeserialize(Segment segment)`                | `((IPacket Packet, Action<IPacket> Handler)? Result, PacketError Error)` | Refuses a frame too short to hold a header, then decrypts (if configured), reads the packet ID, looks up the registry, deserializes, and releases the segment. On success returns the packet with its handler; on failure returns a `null` result and the `PacketError` (`ProtocolViolation`, `DecryptError`, `RegistryError`, `DeserializeError`). The segment is released in all cases. |
+| `Send(Segment segment, int packetSize)`                 | `TransportError`                               | Begins an asynchronous send: `TransportError.None` when the attempt was accepted (its outcome arrives on the transport's completion events), or the reason it was declined, in which case no event fires and the segment is still the caller's to release. |
 | `DisconnectAsync()`                                     | `void`                                         | Graceful disconnect. Delegates to `Connection.DisconnectAsync()`. |
 | `Dispose()`                                             | `void`                                         | Disposes the connection. Idempotent. No event unsubscribes — the Peer subscribes to nothing. |
 
@@ -693,10 +858,12 @@ enum PacketError
 | Value                   | Meaning                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------- |
 | `PoolExhausted`         | Underlying segment pool had no free segment when one was needed during serialization. |
-| `SerializationError`    | Serialization failed (field write or encryptor exception during `SerializeAndEncrypt`). |
-| `DecryptError`          | Decrypt failed (encryptor threw during `DecryptAndDeserialize`).                    |
+| `SerializationError`    | Serialization failed — a field writer returned false during `SerializeAndEncrypt`. |
+| `EncryptionFailed`      | The encryptor reported it could not encrypt this packet (`Encrypt` returned false). The rented segment was released and nothing was sent. |
+| `DecryptError`          | The encryptor reported it could not decrypt the received frame (`Decrypt` returned false). The frame is released and is never read as a packet. For a stateful transform this means the two sides' streams are no longer aligned, so the frames that follow fail the same way — closing that peer is the application's call. |
 | `DeserializeError`      | Deserialize failed (`ReadFieldsFromBuffer` returned false during `DecryptAndDeserialize`). |
 | `RegistryError`         | The packet registry failed to resolve the received packet ID.                        |
+| `ProtocolViolation`     | The received segment is too small for the 2-byte presentation header — malformed remote input; the segment is released before this code returns. |
 
 > `Error == 0` (the enum default) on a returned tuple means **success**.
 
@@ -842,7 +1009,7 @@ interface IPacket : ISegmentManager
 | Property   | Type     | Description                                                                    |
 | ---------- | -------- | ------------------------------------------------------------------------------ |
 | `PacketId` | `ushort` | Unique identifier for this packet type. Used by [`PacketRegistry`](#packetregistry) for dispatch. |
-| `segment`  | `Segment` | Inherited from [`ISegmentManager`](#isegmentmanager). Rented segment.          |
+| `Segment`  | `Segment` | Inherited from [`ISegmentManager`](#isegmentmanager). Rented segment.          |
 | `PacketSize` | `int`   | Inherited from [`ISegmentManager`](#isegmentmanager). Total packet size.       |
 
 #### Methods to implement
@@ -861,7 +1028,7 @@ interface IPacket : ISegmentManager
 public class ChatMessage : IPacket
 {
     public ushort PacketId => 0x0001;
-    public Segment segment { get; set; }
+    public Segment Segment { get; set; }
     public int PacketSize { get; set; }
     public string Text { get; set; }
 
@@ -880,7 +1047,7 @@ public class ChatMessage : IPacket
 }
 ```
 
-**Inherited from** **[`ISegmentManager`](#isegmentmanager):** `Serialize`, `Deserialize`, `segment`, `PacketSize`.
+**Inherited from** **[`ISegmentManager`](#isegmentmanager):** `Serialize`, `Deserialize`, `Segment`, `PacketSize`.
 
 ***
 
@@ -937,10 +1104,33 @@ interface IPacketEncryptor
 
 #### Methods
 
-| Method                                                                  | Description                                                     |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `Encrypt(ReadOnlySpan<byte> source, Span<byte> destination)`            | Encrypts in place. Source and destination may be the same span. |
-| `Decrypt(ReadOnlySpan<byte> source, Span<byte> destination)`            | Decrypts in place. Source and destination may be the same span. |
+| Method                                                                  | Returns | Description                                                     |
+| ----------------------------------------------------------------------- | ------- | --------------------------------------------------------------- |
+| `Encrypt(ReadOnlySpan<byte> source, Span<byte> destination)`            | `bool`  | Encrypts in place. Source and destination may be the same span. `false` = this packet could not be encrypted. |
+| `Decrypt(ReadOnlySpan<byte> source, Span<byte> destination)`            | `bool`  | Decrypts in place. Source and destination are the same span. `false` = this frame is not this transform's plaintext. |
+
+**The two calls are not handed the same shapes**, and an implementation has to be written for both:
+
+* **Out** — `source` is exactly the frame (presentation header + fields); `destination` is the whole
+  send slot, so it can be **longer** than `source`. Walk `source`, never `destination`, or you
+  encrypt bytes the sender never meant to send.
+* **In** — `source` and `destination` are the same span, sliced to the frame, so both are exactly as
+  long as the frame. In place is exact here, which is what lets a cipher decrypt without a scratch
+  buffer.
+* **A failure is a `false` return, never a throw.** `false` means "no usable bytes": the caller
+  releases its buffer and answers with `PacketError.EncryptionFailed` on the send path or
+  `PacketError.DecryptError` on the receive path, so the pool stays whole and the application sees a
+  code. The library will not catch an exception for you: a throw escapes the socket-completion
+  callback and takes the process with it, and it loses the segment it was holding — permanently, one
+  slot per throw, until that connection's pool cannot carry a packet.
+
+One instance is created **per connection** (the factory is invoked once per connection, on both
+`PeerServer` and `PeerClient`), so encryption state is per-connection by construction. That is the
+guarantee an application leans on when it puts a chain, a counter, or a per-session key in here.
+
+These shapes and that per-connection isolation are asserted, not just documented:
+`EncryptionChurnSoakTests` pins the spans handed to an encryptor and proves no instance ever carried
+traffic for two connections, under connection churn over real sockets.
 
 ***
 
@@ -985,8 +1175,9 @@ Socket data arrives
 
 Serialization thread
   var (result, err) = peer.DecryptAndDeserialize(segment)
+    → step 0: span.Length < 2               // remote protocol violation: (null, ProtocolViolation), segment released
     → encryptor?.Decrypt(span, span)         // must not throw; a throw propagates, segment lost
-    → PresentationHeader.Read(span, out id)
+    → PresentationHeader.Read(span, out id)  // cannot throw: step 0 guaranteed the size
     → registry.TryGetEntry(id, out entry)    // on miss: (null, RegistryError), segment released
     → packet = entry.Factory()                 // must not throw; a throw propagates, segment lost
     → packet.Deserialize()                   // on false: (null, DeserializeError); segment released

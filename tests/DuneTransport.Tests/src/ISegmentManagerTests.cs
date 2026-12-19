@@ -16,7 +16,7 @@ namespace DuneTransport.Tests
         // Test implementation of ISegmentManager for testing default methods
         private class TestSegmentManager : ISegmentManager
         {
-            public Segment segment { get; set; }
+            public Segment Segment { get; set; }
             public int PacketSize { get; set; }
             public bool OnSerializeCalled { get; private set; }
             public bool OnDeserializeCalled { get; private set; }
@@ -44,6 +44,7 @@ namespace DuneTransport.Tests
             public bool IsDisposed => false;
             public bool ReceiveArmed => false;
             public bool SendArmed => false;
+            public int MaxPacketSize => ushort.MaxValue;
             public Segment? LastReservedSegment { get; private set; }
 
             public event Action<ITransport>? OnPacketSent;
@@ -51,8 +52,11 @@ namespace DuneTransport.Tests
             public event Action<ITransport, Segment>? OnPacketReceived;
             public event Action<ITransport, TransportError>? OnPacketReceiveFailed;
 
-            public void ReceiveAsync() { }
-            public void SendAsync(Segment packet, int packetSize) { }
+            public TransportError ReceiveAsync() => TransportError.None;
+            public bool IsContinuousReceive => false;
+            public TransportError ReceiveContinuousAsync() => TransportError.None;
+            public bool StopContinuousReceive() => false;
+            public TransportError SendAsync(Segment packet, int packetSize) => TransportError.None;
 
             public bool TryReserveSendPacket(out Segment segment)
             {
@@ -82,8 +86,8 @@ namespace DuneTransport.Tests
             Assert.Equal(SerializeResult.Ok, result);
             Assert.True(manager.OnSerializeCalled, "OnSerialize should be called");
             // The segment should be set to the reserved one, ready for the caller to post-process.
-            Assert.True(manager.segment.SegmentIndex > 0, "Segment should be reserved and assigned");
-            Assert.Equal(transport.LastReservedSegment?.SegmentIndex, manager.segment.SegmentIndex);
+            Assert.True(manager.Segment.SegmentIndex > 0, "Segment should be reserved and assigned");
+            Assert.Equal(transport.LastReservedSegment?.SegmentIndex, manager.Segment.SegmentIndex);
         }
 
         [Fact]
@@ -147,7 +151,7 @@ namespace DuneTransport.Tests
 
             var manager = new TestSegmentManager
             {
-                segment = segment,
+                Segment = segment,
                 PacketSize = 10
             };
 
@@ -180,7 +184,7 @@ namespace DuneTransport.Tests
 
             var manager = new TestSegmentManager
             {
-                segment = segment,
+                Segment = segment,
                 PacketSize = 10,
                 OnDeserializeResult = false // Simulate failure
             };
@@ -205,7 +209,7 @@ namespace DuneTransport.Tests
 
             var manager = new TestSegmentManager
             {
-                segment = segment,
+                Segment = segment,
                 PacketSize = 42
             };
 
@@ -228,14 +232,18 @@ namespace DuneTransport.Tests
             public bool IsDisposed => true;
             public bool ReceiveArmed => false;
             public bool SendArmed => false;
+            public int MaxPacketSize => ushort.MaxValue;
 
             public event Action<ITransport>? OnPacketSent;
             public event Action<ITransport, Segment, TransportError>? OnPacketSendFailed;
             public event Action<ITransport, Segment>? OnPacketReceived;
             public event Action<ITransport, TransportError>? OnPacketReceiveFailed;
 
-            public void ReceiveAsync() { }
-            public void SendAsync(Segment packet, int packetSize) { }
+            public TransportError ReceiveAsync() => TransportError.None;
+            public bool IsContinuousReceive => false;
+            public TransportError ReceiveContinuousAsync() => TransportError.None;
+            public bool StopContinuousReceive() => false;
+            public TransportError SendAsync(Segment packet, int packetSize) => TransportError.None;
             public bool TryReserveSendPacket(out Segment segment)
             {
                 segment = default;

@@ -30,8 +30,20 @@ namespace DuneSession.SocketConnectors.Interface
         /// Raised when a connection is successfully established.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// The <see cref="IConnection"/> provides access to the underlying <see cref="DuneTransport.Transport.Interface.ITransport"/>
         /// for sending and receiving data.
+        /// </para>
+        /// <para>
+        /// Ownership moves by the call: the connection is this subscriber's to dispose
+        /// from the moment the handler is entered. A connector that is being disposed
+        /// while an attempt is in flight abandons it — its socket is disposed, which
+        /// aborts the operation, and the late completion exits at the in-flight guard
+        /// without raising anything. An attempt that had already got past its own
+        /// disposal check can still reach this handler after <see cref="IDisposable.Dispose"/>
+        /// returned, so a subscriber that has begun tearing down must re-validate and
+        /// dispose what it is handed.
+        /// </para>
         /// </remarks>
         event Action<IConnection>? OnConnected;
 

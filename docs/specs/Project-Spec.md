@@ -20,11 +20,15 @@ Consumers depend on `DunePresentation` and treat the lower layers as implementat
 
 2. **The library never auto-disconnects on error conditions.** Socket errors (connection reset, network unreachable) surface as events with reason codes; the application decides whether to retry, disconnect, or dispose. A TCP FIN (the 'finish' flag) — the peer's explicit intent to close — triggers an automatic disconnect signal, since there is nothing left to recover.
 
-3. **No application-level loops.** The only self-driving behavior is the receive re-arm inside Transport's SocketAsyncEventArgs (SAEA) callback — after each completed phase of the two-phase receive (header → payload), the callback re-issues the socket operation to handle stream fragmentation. This is an internal I/O state machine, not an application dispatch loop. The application may run its own loops (e.g., a main loop iterating over connected sockets), but the library does not impose or require any.
+3. **No application-level loops.** The only self-driving behavior is the receive re-arm inside Transport's SocketAsyncEventArgs (SAEA) callback — after each completed phase of the two-phase receive (header → payload), the callback re-issues the socket operation to handle stream fragmentation, and — only if the application asked for continuous receive mode — it begins the next packet's read as well. Both are an internal I/O state machine, not an application dispatch loop: the mode is chosen per connection by one call, stops on one call, and stops by itself where the receive pool runs dry. The application may run its own loops (e.g., a main loop iterating over connected sockets), but the library does not impose or require any.
 
 4. **Single-flight per connection.** Each connection accepts one send and one receive operation at a time. Reentrant calls are rejected with a reason code. The application is responsible for serializing its own calls.
 
 5. **Zero-copy serialization.** Packets serialize and deserialize directly into and from pooled byte buffers without intermediate allocations. The library uses a fixed-size segment pool — there is no per-packet garbage collection.
+
+6. **Latency is configured, not inherited.** Nagle's algorithm is switched off on every socket the transport carries (`TransportOptions.NoDelay`, on by default). Nagle holds a small write until the previous one has been acknowledged, so a lone packet on an idle connection can wait for the peer's delayed acknowledgement before it leaves the NIC — an unacceptable hold sitting underneath a low-latency library that batches nothing of its own and hands every packet straight to the socket. The option is opt-out for connections that stream large messages and would rather spend fewer packets than less time, and it is applied in both directions so a socket ends up where the options say rather than where its caller left it.
+
+7. **A packet that cannot be framed is refused, never re-encoded.** The length prefix is 2 bytes, so payloads exist that this connection has no length for; `SendAsync` declines them with `PacketTooLarge` against `ITransport.MaxPacketSize`, and pool sizing that could hold such a payload is rejected where it is configured. Casting the length down to 16 bits was the old behaviour, and it produced a short frame full of a long packet's bytes with nothing reported on either side.
 
 ***
 
@@ -57,21 +61,35 @@ In both cases the application owns the resulting `Peer` and is responsible for d
    success the framed segment, on failure `null` plus the reason.
 2. You call `peer.Send(segment, packetSize)`. The transport prepends its 2-byte **length header** and
    issues `SendAsync`.
-3. `SendAsync` is **single-flight**: only one send is in flight at a time; a concurrent send is
-   rejected with `SendAlreadyPending`, not queued. On success the transport releases the segment and
-   fires `OnPacketSent`; on failure the segment's ownership transfers to you to retry or release.
+3. `SendAsync` **answers the attempt on the spot**: it returns `TransportError.None` when the attempt
+   was accepted, or the reason it was declined (`SendAlreadyPending`, `SocketDisconnected`,
+   `ObjectDisposed`, `PacketTooLarge`, `InvalidSegment`). A decline fires no event and the segment never left your hands,
+   so you release it. Only an **accepted** attempt produces completion events: on success the transport
+   releases the segment and fires `OnPacketSent`; on failure the segment comes back to you on
+   `OnPacketSendFailed`, to retry or release.
+4. `SendAsync` is **single-flight**: only one send is in flight at a time; a concurrent send is
+   declined, not queued.
 
 ### Receiving a packet (wire → typed packet)
 
-1. You arm a receive with `peer.Connection.Transport.ReceiveAsync()`. The transport reads in **two
-   phases** — first the 2-byte length header, then the declared payload — reassembling fragmented
-   reads, then fires `OnPacketReceived` with a **receive segment** (ownership transfers to you).
-2. You call `peer.DecryptAndDeserialize(segment)`. It decrypts in place (if configured), reads the
-   2-byte packet-ID, looks the ID up in the `PacketRegistry`, factory-creates the packet, and
-   deserializes the fields. It returns `((packet, handler), PacketError)` — on success the packet plus
-   its registered handler.
-3. You invoke `handler(packet)`, then release the segment. The next receive is armed only when *you*
-   call `ReceiveAsync()` again — the library does not re-arm on its own.
+1. You arm a receive with `peer.Connection.Transport.ReceiveAsync()`, which returns
+   `TransportError.None` when it armed the operation or the reason it declined (`PoolExhausted`,
+   `ReceiveAlreadyPending`, `SocketDisconnected`, `ObjectDisposed`). A decline fires no event, and
+   because nothing is in flight, re-arming is **your** job — nobody is coming to do it for you.
+   `ReceiveContinuousAsync()` is the same arm with the follow-on re-arms delegated to the transport.
+   Once armed, the transport reads in **two phases** — first the 2-byte length header, then the
+   declared payload — reassembling fragmented reads, then fires `OnPacketReceived` with a
+   **receive segment** (ownership transfers to you).
+2. You call `peer.DecryptAndDeserialize(segment)`. It refuses a frame too short to hold its header,
+   then decrypts in place (if configured), reads the 2-byte packet-ID, looks the ID up in the
+   `PacketRegistry`, factory-creates the packet, and deserializes the fields. It returns
+   `((packet, handler), PacketError)` — on success the packet plus its registered handler. The length
+   check runs **before** the decryptor, because a frame that could never have been a packet must not
+   advance a stateful transform and corrupt every packet after it.
+3. You invoke `handler(packet)`, then release the segment. The next receive is armed when *you* call
+   `ReceiveAsync()` again — or, in continuous receive mode, by the transport once your handler has
+   returned. Either way the mode is yours to withdraw (`StopContinuousReceive`), and a pool the
+   segments filled stops the reading with one `PoolExhausted` report rather than a spin.
 
 ### Disconnecting
 
@@ -108,12 +126,59 @@ Raw byte send and receive with I/O error notification.
 
 * **Packet sent:** segment released by Transport (it owns the buffer layout). The subscriber receives only a completion signal.
 * **Packet received:** segment ownership transfers to the subscriber. The subscriber must release it.
+  With no subscriber at all, the transport releases it: a packet nobody will read returns to the pool
+  rather than leaking a slot permanently.
 * **Packet receive failed:** no segment is passed; any rented segment has already been released by Transport.
 * **Packet send failed:** segment ownership transfers to the subscriber. The subscriber must either retry with `SendAsync()` or call `Release()`. All error types follow this same contract — the application decides based on the `TransportError` code.
 
+A reason code has to be **worth reading**. The transport decides a socket failure's code by asking one
+question of the operating system's code: *does this say the connection is gone?* A reset, an aborted
+connection, a host or network that stopped answering, a socket shut down from under the operation all
+say yes and are reported as `SocketDisconnected`, alongside a graceful FIN; anything else — a local
+resource or permission problem, an operation the local stack interrupted, a code the transport does not
+recognise — is `SocketError`. The connection is treated as dead either way, but only the first group is
+a peer going away, and that is the group a reconnect policy is written against. Collapsing every socket
+failure into one catch-all made the ordinary death of a connection arrive wearing a code that does not
+mention the connection dying, which left the layer above with no distinction to act on.
+* **A declined `SendAsync`/`ReceiveAsync`:** nothing was handed over, so nothing transfers. The segment
+  (if any) is still the caller's, and the caller releases it.
+
+### Answers and announcements
+
+The library splits its results along one line, and every API sits on the right side of it:
+
+* **Something the caller could know at the moment it asked** comes back **from the call** — a return
+  value or an out parameter. `TryStartListening`, `TryConnect`, `TryReserveSendPacket`,
+  `SendAsync`/`ReceiveAsync` declines. No event fires for these, because the caller is the only
+  possible audience and it is already listening on the stack frame.
+* **Something only the socket knows later** is **announced** on a completion event: `OnPacketSent`,
+  `OnPacketSendFailed`, `OnPacketReceived`, `OnPacketReceiveFailed`, `OnConnected`, `OnAcceptFailed`.
+
+Two properties follow, and they are the reason for the split. A decline reported as an event would
+re-enter the caller's own handler from inside the caller's own call (re-entrancy through the back
+door), and a decline reported through a channel that is *optional* — an event with no subscriber —
+vanishes, taking a pooled segment with it. Ownership therefore moves by claim (return value, out
+parameter, or an accepted attempt), never by whoever happens to be listening.
+
+A **hand-off** (an accepted connection from `OnClientConnected`, a connected one from
+`OnConnected`) is a claim too, and the close protocol treats it as one: the connection goes to the
+subscriber, or the library closes it — never to nobody, left open. Because closing a listener or a
+connector deliberately does **not** wait on application code, a hand-off that had already passed
+its last check when the close raised its mark can still reach its subscriber after the close
+returned; that is the whole of the remainder, and it is why the receiving side re-validates its own
+teardown before acting on a hand-off (`PeerServer` does exactly that). What the close does
+guarantee is the part a close can control: one hand-off per accepted socket, and the socket closed
+by whoever does not take it.
+
 ### API Caveats
 
-**Send retry contract:** When `OnPacketSendFailed` fires, the transport's send-operation state is cleared and it can technically accept a new `SendAsync()` call. However, the application must not send a different packet until the failed one is resolved — either retried or released. Sending a new packet while a previous failure is unresolved is an application-level error: the library provides no ordering or queuing guarantees, and packets may arrive out of intended sequence.
+**Send retry contract:** When `OnPacketSendFailed` fires, the transport's send-operation state is cleared and it can technically accept a new `SendAsync()` call. However, the application must not send a different packet until the failed one is resolved — either retried or released. Sending a new packet while a previous failure is unresolved is an application-level error: the library provides no ordering or queuing guarantees, and packets may arrive out of intended sequence. A *declined* send is not covered by this contract: it never became an attempt, so the caller is free to act on it immediately (release it, or try again later).
+
+**Remote malformed frames are never exceptions:** a frame whose declared payload is shorter than the
+2-byte presentation ID header is answered with `PacketError.ProtocolViolation` (the segment released)
+rather than thrown. This code runs inside the receive subscriber on a socket-completion thread, where
+a throw is uncatchable and takes the process with it — and the frame that triggers it is whatever a
+peer chose to send.
 
 ### Edge Cases
 
@@ -162,6 +227,15 @@ Wires transport, registry, and encryption together. Pure methods with no interna
 
 An optional symmetric encryption hook applied in-place to the framed payload (header + fields) on both send and receive. The application supplies the encryption implementation.
 
+The encryptor is created **once per connection** — `PeerServer` and `PeerClient` each invoke the
+factory per connection — so per-connection cipher state (a chain, a counter, a session key) is a
+construction guarantee rather than something the application has to defend. The two directions are
+not handed the same spans, and an implementation is written for both: outbound, the source is exactly
+the frame while the destination is the whole send slot and may be **longer**, so the transform walks
+the source; inbound, both spans are the same span, sliced to the frame. A throwing encryptor is a
+contract violation with no containment available — on receive it escapes a socket-completion callback,
+where nothing above it can catch.
+
 ### Connection Helpers
 
 PeerServer and PeerClient are factory helpers that wire up connectors, packet registry, and optional encryption, then produce ready-to-use peer instances. PeerServer accepts connections and creates a peer per client. PeerClient connects to a remote and creates a peer on success. The application owns each peer and is responsible for calling `Dispose()` when done.
@@ -201,7 +275,7 @@ Key properties:
 
 * **The library provides no task-based APIs.** All I/O is callback-driven via `SocketAsyncEventArgs`. The application owns all scheduling — it wraps callbacks in tasks, queues, or threads as it sees fit.
 * **Events fire on I/O completion threads.** SAEA callbacks execute on whatever thread-pool thread completed the socket operation. Event handlers must not assume they run on the caller's thread.
-* **The application decides when to re-arm.** A socket being ready to send or receive is a necessary but not sufficient condition — the application may choose not to re-arm (e.g., during shutdown, backpressure, or resource constraints). The library never forces an operation.
+* **The application decides when to re-arm.** A socket being ready to send or receive is a necessary but not sufficient condition — the application may choose not to re-arm (e.g., during shutdown, backpressure, or resource constraints). The library never forces an operation. Continuous receive mode is that decision taken once instead of per packet, and it is withdrawn by one call, by a hand-armed read taking the slot back, or by the pool running dry.
 * **Cross-thread data passing is the application's responsibility.** If the application queues packets from an I/O callback thread for consumption on a main loop thread, it must provide its own synchronization (e.g., `ConcurrentQueue<T>`). The library does not impose or provide this.
 
 ## What Is Not Included

@@ -20,7 +20,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DunePresentation\DunePresentation.csproj" />
-    <ProjectReference Include="..\..\..\DuneNetworkingApplicationDemo\src\DemoPackets\DemoPackets.csproj" />
   </ItemGroup>
 
 </Project>

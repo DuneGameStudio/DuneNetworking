@@ -5,7 +5,6 @@ using System.Threading;
 using DuneSession.SocketConnectors.Interface;
 using DuneTransport.Transport;
 
-
 namespace DuneSession.SocketConnectors
 {
     /// <summary>
@@ -31,9 +30,14 @@ namespace DuneSession.SocketConnectors
     /// connection is unaffected by the double dispose.
     /// </para>
     /// <para>
-    /// Events are never raised after <see cref="Dispose"/>: an in-flight connect is
-    /// abandoned — its socket is disposed (which aborts the operation), and the late
-    /// completion exits at the in-flight guard without raising anything.
+    /// An in-flight connect is abandoned by <see cref="Dispose"/>: its socket is disposed
+    /// (which aborts the operation), and the late completion exits at the in-flight guard
+    /// without raising anything. A completion that had already passed its own disposal
+    /// check when the dispose raised its mark can still reach its subscriber after the
+    /// dispose returned — a dispose does not wait on application code — so what the close
+    /// guarantees is the part it owns: one hand-off per attempt, and the connection disposed
+    /// by whoever does not take it, never dropped unowned. A subscriber that has begun its
+    /// own teardown re-validates that fact before acting.
     /// </para>
     /// <para>
     /// Dispose follows the close protocol: it holds for a connect start that is
@@ -45,8 +49,8 @@ namespace DuneSession.SocketConnectors
     /// </remarks>
     public class ClientConnector : IClientConnector
     {
-        private volatile Socket? socket;
-        private volatile IConnection? connection;
+        private volatile Socket? _socket;
+        private volatile IConnection? _connection;
         private readonly TransportOptions _options;
         /// <summary>Connection attempt state: 0 = idle, 1 = claimed (a start is
         /// running: between claiming and issuing — a transient with no blocking call
@@ -57,17 +61,19 @@ namespace DuneSession.SocketConnectors
         /// blocking call. A dispose may never outrun a state-1 start, but may safely
         /// run over a state-2 operation, whose aborted completion exits silently at
         /// the guard. Accessed only through Interlocked and Volatile.</summary>
-        private int connectingState;
+        private int _connectingState;
         /// <summary>Dispose guard: 0 = active, 1 = disposed.</summary>
         private int _disposed;
 
         /// <inheritdoc />
-        public bool IsConnected => connection?.IsConnected ?? false;
+        public bool IsConnected => _connection?.IsConnected ?? false;
 
         // Subscribers run on socket-completion threads and must not throw:
         // a throw escapes the completion callback and crashes the process.
+        /// <inheritdoc />
         public event Action<IConnection>? OnConnected;
 
+        /// <inheritdoc />
         public event Action<SocketError>? OnConnectFailed;
 
         /// <summary>
@@ -126,13 +132,13 @@ namespace DuneSession.SocketConnectors
                 return false;
             }
 
-            IPEndPoint endPoint = new IPEndPoint(parsed!, port);
+            IPEndPoint endPoint = new IPEndPoint(parsed, port);
 
             // Claim with a compare-and-set from idle only: a losing caller must not
             // write the slot — a plain exchange would clobber a state-2 (in-flight)
             // slot with its own 1 and leave a claim with no owner for Dispose's
             // hold to wait on forever.
-            if (Interlocked.CompareExchange(ref connectingState, 1, 0) != 0)
+            if (Interlocked.CompareExchange(ref _connectingState, 1, 0) != 0)
             {
                 error = SocketError.SocketError;
                 return false;
@@ -146,8 +152,8 @@ namespace DuneSession.SocketConnectors
 
             try
             {
-                socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                var s = socket;
+                _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                var s = _socket;
                 connectEventArgs.RemoteEndPoint = endPoint;
 
                 // Mutual confirmation with Dispose: Dispose holds for this claim
@@ -165,9 +171,9 @@ namespace DuneSession.SocketConnectors
                     connectEventArgs.Dispose();
                     // Clear the slot before the socket dispose: this is what
                     // releases a Dispose that is holding for this claim.
-                    Interlocked.Exchange(ref connectingState, 0);
-                    socket?.Dispose();
-                    socket = null;
+                    Interlocked.Exchange(ref _connectingState, 0);
+                    _socket?.Dispose();
+                    _socket = null;
                     error = SocketError.SocketError;
                     return false;
                 }
@@ -179,7 +185,10 @@ namespace DuneSession.SocketConnectors
                     // dispose may safely run over it (it aborts and the late
                     // completion exits at the guard). This transition is what
                     // releases any dispose that was holding for this claim.
-                    Interlocked.Exchange(ref connectingState, 2);
+                    // CAS, not Exchange: ProcessConnect can clear the slot before
+                    // this line runs (instant connection); stamping 2 over the
+                    // cleared slot would refuse every later connect forever.
+                    Interlocked.CompareExchange(ref _connectingState, 2, 1);
                     error = SocketError.Success;
                     return true;
                 }
@@ -194,9 +203,9 @@ namespace DuneSession.SocketConnectors
                 // Clear the slot first: this is what releases a Dispose that is
                 // holding for this claim. The OS error rides out in `error` —
                 // reported, never thrown.
-                Interlocked.Exchange(ref connectingState, 0);
-                socket?.Dispose();
-                socket = null;
+                Interlocked.Exchange(ref _connectingState, 0);
+                _socket?.Dispose();
+                _socket = null;
                 error = ex.SocketErrorCode;
                 return false;
             }
@@ -226,18 +235,28 @@ namespace DuneSession.SocketConnectors
             // here — the socket (if any) already belongs to Dispose. A state of
             // 0 means Dispose cleared the slot first; both 1 (a synchronous
             // completion) and 2 (an in-flight one) are legitimate completions.
-            if (Interlocked.Exchange(ref connectingState, 0) == 0)
+            if (Interlocked.Exchange(ref _connectingState, 0) == 0)
             {
                 e.Dispose();
                 return;
             }
 
-            // Dispose the per-attempt SocketAsyncEventArgs to release its pooled buffer
+            // Read the attempt's outcome BEFORE disposing the event object, and keep reading
+            // only the locals afterwards. This is a per-attempt SocketAsyncEventArgs, and
+            // Dispose returns it to the runtime's internal cache — where the next
+            // TryConnect, which this method has already unblocked by clearing the slot above,
+            // can take the very same instance and start writing its own operation into it.
+            // Reading e.SocketError or e.ConnectSocket after Dispose therefore risks reading
+            // another attempt's state: at best a wrong error code, at worst a null
+            // ConnectSocket handed to new Connection(...), whose first move is socket.Connected
+            // — a NullReferenceException on the completion thread, where nothing catches it.
+            SocketError outcome = e.SocketError;
+            Socket? connected = e.ConnectSocket;
             e.Dispose();
 
-            if (e.SocketError != SocketError.Success)
+            if (outcome != SocketError.Success)
             {
-                FailAttempt(e.SocketError);
+                FailAttempt(outcome);
                 return;
             }
 
@@ -274,10 +293,10 @@ namespace DuneSession.SocketConnectors
             // too (a no-op) and hands nothing out, while the previous was
             // already disposed by the path. Every interleaving disposes the
             // previous connection effectively once and never leaks it.
-            IConnection? previous = connection;
-            var conn = new Connection(e.ConnectSocket, _options);
-            connection = conn;
-            socket = null; // the connection owns the socket now
+            IConnection? previous = _connection;
+            var conn = new Connection(connected!, _options);
+            _connection = conn;
+            _socket = null; // the connection owns the socket now
 
             previous?.Dispose();
 
@@ -285,7 +304,7 @@ namespace DuneSession.SocketConnectors
             // hand nothing out in that case.
             if (Volatile.Read(ref _disposed) == 1)
             {
-                connection = null;
+                _connection = null;
                 conn.Dispose();
                 return;
             }
@@ -298,7 +317,7 @@ namespace DuneSession.SocketConnectors
         /// <summary>
         /// Single cleanup for the asynchronous failure path: disposes the attempt
         /// socket, clears the in-flight guard, and fires <see cref="OnConnectFailed"/>
-        /// — subscriber-guarded, and never after <see cref="Dispose"/>.
+        /// — subscriber-guarded against the disposal mark, and silent once it is set.
         /// </summary>
         private void FailAttempt(SocketError error)
         {
@@ -306,10 +325,10 @@ namespace DuneSession.SocketConnectors
             // Dispose that is holding for this claim, before the socket dispose
             // below runs (racing disposes are harmless — disposing an
             // already-disposed socket is a no-op).
-            Interlocked.Exchange(ref connectingState, 0);
+            Interlocked.Exchange(ref _connectingState, 0);
 
-            socket?.Dispose();
-            socket = null;
+            _socket?.Dispose();
+            _socket = null;
 
             if (Volatile.Read(ref _disposed) == 1)
                 return;
@@ -318,6 +337,18 @@ namespace DuneSession.SocketConnectors
             OnConnectFailed?.Invoke(error);
         }
 
+        /// <summary>
+        /// Stops the connector: no further attempt may start, an in-flight connect is
+        /// abandoned (its socket is disposed, which aborts it, and the late completion exits
+        /// at the guard without raising anything), and the connection this connector last
+        /// produced is disposed. Idempotent.
+        /// </summary>
+        /// <remarks>
+        /// Holds for an attempt that is between claiming and issuing before closing, per the
+        /// close protocol, so a start cannot be left driving a socket call into a socket that
+        /// is going away. An in-flight connect is never waited for: aborting it is safe, and
+        /// waiting would make Dispose's duration the network's, not this object's.
+        /// </remarks>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
@@ -330,18 +361,18 @@ namespace DuneSession.SocketConnectors
             // is never waited for, because aborting it is safe (its late
             // completion exits at the guard).
             var spin = new SpinWait();
-            while (Volatile.Read(ref connectingState) == 1)
+            while (Volatile.Read(ref _connectingState) == 1)
                 spin.SpinOnce();
 
-            connection?.Dispose();
-            connection = null;
+            _connection?.Dispose();
+            _connection = null;
 
             // Abandon any in-flight connect: the socket dispose below aborts the
             // pending operation, and the cleared slot makes the late completion
             // exit silently in ProcessConnect.
-            Interlocked.Exchange(ref connectingState, 0);
-            socket?.Dispose();
-            socket = null;
+            Interlocked.Exchange(ref _connectingState, 0);
+            _socket?.Dispose();
+            _socket = null;
         }
     }
 }

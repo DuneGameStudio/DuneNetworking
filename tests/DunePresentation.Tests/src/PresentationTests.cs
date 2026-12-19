@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using DunePresentation.Encryption.Interface;
 using DunePresentation.Packet;
@@ -130,14 +133,21 @@ namespace DunePresentation.Tests
             public bool IsDisposed => false;
             public bool ReceiveArmed => false;
             public bool SendArmed => false;
+            public int MaxPacketSize => ushort.MaxValue;
 
             public event Action<ITransport>? OnPacketSent;
             public event Action<ITransport, Segment, TransportError>? OnPacketSendFailed;
             public event Action<ITransport, Segment>? OnPacketReceived;
             public event Action<ITransport, TransportError>? OnPacketReceiveFailed;
 
-            public void ReceiveAsync() { }
-            public void SendAsync(Segment packet, int packetSize) { }
+            public TransportError ReceiveAsync() => TransportError.None;
+            public TransportError SendAsync(Segment packet, int packetSize) => TransportError.None;
+
+            // Continuous mode is not part of what this fake is for: it only has to be able to
+            // answer the question without lying about having been asked it.
+            public bool IsContinuousReceive => false;
+            public TransportError ReceiveContinuousAsync() => TransportError.None;
+            public bool StopContinuousReceive() => false;
 
             public bool TryReserveSendPacket(out Segment segment)
             {
@@ -412,19 +422,59 @@ namespace DunePresentation.Tests
         }
 
         [Fact]
-        public void Peer_DecryptAndDeserialize_SegmentTooSmall_Propagates()
+        public void Peer_DecryptAndDeserialize_SegmentTooSmall_ReturnsProtocolViolation_AndReleases()
         {
+            // A frame shorter than the 2-byte presentation header is remote input, and
+            // this code runs on the socket-completion thread inside the receive
+            // subscriber — a throw there is a process kill any peer can trigger with one
+            // 1-byte frame. The answer is a code, and the segment goes back to the pool.
             var transport = new MockTransport { ReserveSendResult = true };
             var connection = new MockConnection(transport);
             var registry = new PacketRegistry();
             var peer = new global::DunePresentation.Peer.Peer(connection, registry);
 
-            // Segment with only 1 byte (less than 2-byte header): the header read
-            // now throws instead of being contained (contract: framed payloads are
-            // always header-sized; a too-small segment is a documented foot gun).
-            var segment = new Segment(1, new byte[1], _ => { });
+            bool released = false;
+            var oneByte = new Segment(1, new byte[1], _ => released = true);
 
-            Assert.Throws<ArgumentException>(() => peer.DecryptAndDeserialize(segment));
+            var result = peer.DecryptAndDeserialize(oneByte);
+
+            Assert.False(result.Result.HasValue, "a malformed frame must not produce a packet");
+            Assert.Equal(PacketError.ProtocolViolation, result.Error);
+            Assert.True(released, "the rejected segment was never returned to the pool");
+
+            // The empty payload is the same violation, and it must not throw either.
+            bool emptyReleased = false;
+            var empty = new Segment(2, new byte[0], _ => emptyReleased = true);
+            Assert.Equal(PacketError.ProtocolViolation, peer.DecryptAndDeserialize(empty).Error);
+            Assert.True(emptyReleased, "the rejected empty segment was never returned to the pool");
+
+            // And the refusal happens before the encryptor is consulted. A nonce-counting
+            // or chain-ciphered encryptor advances once per Decrypt, so decrypting a frame
+            // that could never have been valid would move the crypto stream forward for
+            // bytes the sender never encrypted, and every packet after it would decrypt to
+            // noise. One short frame would silently poison a whole connection.
+            var countingEncryptor = new MockEncryptor();
+            using var guarded = new global::DunePresentation.Peer.Peer(
+                new MockConnection(new MockTransport()), new PacketRegistry(), countingEncryptor);
+            bool guardedReleased = false;
+            var tooShort = new Segment(3, new byte[1], _ => guardedReleased = true);
+
+            Assert.Equal(PacketError.ProtocolViolation, guarded.DecryptAndDeserialize(tooShort).Error);
+            Assert.False(countingEncryptor.DecryptCalled,
+                "a frame too short to hold a header reached the encryptor: the crypto stream "
+                + "advanced for bytes no peer ever encrypted");
+            Assert.True(guardedReleased, "the rejected segment was never returned to the pool");
+
+            // Positive control: the same encryptor must be consulted for a frame that is
+            // long enough. Without it, the assertion above would pass for a fake that never
+            // records anything.
+            bool enoughReleased = false;
+            var justLongEnough = new Segment(4, new byte[2], _ => enoughReleased = true);
+            Assert.Equal(PacketError.RegistryError, guarded.DecryptAndDeserialize(justLongEnough).Error);
+            Assert.True(countingEncryptor.DecryptCalled,
+                "a well-formed frame never reached the encryptor, so the check above proves nothing");
+            Assert.True(enoughReleased, "the unregistered-id segment was never returned to the pool");
+
             peer.Dispose();
         }
 
@@ -1118,6 +1168,105 @@ namespace DunePresentation.Tests
         }
 
         [Fact]
+        public void Peer_EncryptorDeclines_SendIsAbandonedAndThePoolStaysWhole()
+        {
+            // The failure channel IPacketEncryptor now asks for: report it by returning false.
+            // The rented slot has to come back on this path — that is the entire reason the
+            // channel exists — nothing may reach the wire, and the caller has to be told which
+            // step refused, because "not sent" and "sent" must never be ambiguous.
+            var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Listen(1);
+            int port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+
+            var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            clientSocket.Connect(new IPEndPoint(IPAddress.Loopback, port));
+            var serverSocket = listener.Accept();
+            listener.Close();
+
+            try
+            {
+                var encryptor = new MockEncryptor { SimulateEncryptFailure = true };
+                var connection = new Connection(serverSocket);
+                var peer = new global::DunePresentation.Peer.Peer(connection, new PacketRegistry(), encryptor);
+                var transport = connection.Transport;
+
+                // Hold 31 of the 32 default send segments, so the one this call rents is the last.
+                var held = new List<Segment>();
+                for (int i = 0; i < 31; i++)
+                {
+                    Assert.True(transport.TryReserveSendPacket(out Segment s));
+                    held.Add(s);
+                }
+
+                var (segment, error) = peer.SerializeAndEncrypt(new EchoPacket { Text = "x" });
+
+                Assert.Null(segment);
+                Assert.Equal(PacketError.EncryptionFailed, error);
+                Assert.True(encryptor.EncryptCalled,
+                    "the encryptor was never consulted, so this says nothing about a refusal");
+
+                // Unlike the throwing case above, the pool is whole: the last slot is reservable
+                // again the moment the call returns.
+                Assert.True(transport.TryReserveSendPacket(out Segment reclaimed),
+                    "a declined send kept its segment: the pool leaked on the failure channel meant "
+                    + "to stop leaking");
+                reclaimed.Release();
+
+                foreach (var s in held) s.Release();
+                int reservable = 0;
+                var extra = new List<Segment>();
+                while (transport.TryReserveSendPacket(out Segment s2))
+                {
+                    reservable++;
+                    extra.Add(s2);
+                }
+                Assert.Equal(32, reservable);
+                foreach (var s in extra) s.Release();
+
+                connection.Dispose();
+            }
+            finally
+            {
+                try { clientSocket.Close(); } catch { }
+                try { serverSocket.Close(); } catch { }
+            }
+        }
+
+        [Fact]
+        public void Peer_DecryptorDeclines_FrameIsRefusedAndReleased()
+        {
+            // A frame this side cannot decrypt is not a packet: no header read, no registry
+            // lookup, no handler, and the frame back in the pool — the same shape as every other
+            // inbound refusal, so an application handles one code and one rule.
+            var registry = new PacketRegistry();
+            var failing = new MockEncryptor { SimulateDecryptFailure = true };
+            using var peer = new global::DunePresentation.Peer.Peer(
+                new MockConnection(new MockTransport()), registry, failing);
+
+            bool released = false;
+            var frame = new Segment(1, new byte[] { 0x21, 0x00, 0x42 }, _ => released = true);
+
+            var result = peer.DecryptAndDeserialize(frame);
+
+            Assert.False(result.Result.HasValue, "undecryptable bytes were turned into a packet");
+            Assert.Equal(PacketError.DecryptError, result.Error);
+            Assert.True(failing.DecryptCalled, "the decryptor was never asked, so this proves nothing");
+            Assert.True(released, "the refused frame was never returned to the pool");
+
+            // Control: the same bytes with a working decryptor get past the refusal and fail at
+            // the next step instead, which is what makes DecryptError the refusal's own answer
+            // rather than a code this frame would have produced anyway.
+            using var working = new global::DunePresentation.Peer.Peer(
+                new MockConnection(new MockTransport()), registry, new MockEncryptor());
+            bool controlReleased = false;
+            var sameBytes = new Segment(2, new byte[] { 0x21, 0x00, 0x42 }, _ => controlReleased = true);
+            Assert.Equal(PacketError.RegistryError, working.DecryptAndDeserialize(sameBytes).Error);
+            Assert.True(controlReleased);
+        }
+
+        [Fact]
         public async Task Peer_DecryptorThrow_ReceivePipelineStaysHealthy()
         {
             // A throwing decryptor propagates and the segment is lost (documented
@@ -1181,11 +1330,17 @@ namespace DunePresentation.Tests
         {
             private readonly bool _throwOnDecrypt;
             public ThrowingEncryptor(bool simulateDecryptThrow) => _throwOnDecrypt = simulateDecryptThrow;
-            public void Encrypt(ReadOnlySpan<byte> source, Span<byte> dest) => source.CopyTo(dest);
-            public void Decrypt(ReadOnlySpan<byte> source, Span<byte> dest)
+            public bool Encrypt(ReadOnlySpan<byte> source, Span<byte> dest)
+            {
+                source.CopyTo(dest);
+                return true;
+            }
+
+            public bool Decrypt(ReadOnlySpan<byte> source, Span<byte> dest)
             {
                 if (_throwOnDecrypt) throw new CryptographicException("Decrypt failed");
                 source.CopyTo(dest);
+                return true;
             }
         }
 
@@ -1315,79 +1470,108 @@ namespace DunePresentation.Tests
 
         #region Concurrency Tests
 
-        [Fact]
-        public async Task Peer_ConcurrentSerializeAndDeserialize()
+                [Fact]
+        public void Peer_ConcurrentSerializeAndDeserialize_NoFault_AndEverySegmentAccountedFor()
         {
+            // Concurrent use of one peer is the multi-threaded infrastructure's normal
+            // shape, so "no exception escaped" must be MEASURED, not swallowed: the
+            // version this replaces wrapped each iteration in catch { }, which turned a
+            // real fault into a pass. Segments handed back are released by the caller (the
+            // contract), and every decoded segment must come back exactly once.
             var transport = new MockTransport { ReserveSendResult = true };
             var connection = new MockConnection(transport);
             var registry = new PacketRegistry();
             registry.RegisterHandler<EchoPacket>(0x0003, null!, _ => _ => { });
 
             var peer = new global::DunePresentation.Peer.Peer(connection, registry);
+            var faults = new ConcurrentQueue<Exception>();
+            var released = 0;
 
-            try
+            var start = new ManualResetEventSlim();
+            var threads = new Thread[4];
+            for (int t = 0; t < threads.Length; t++)
             {
-                var t1 = System.Threading.Tasks.Task.Run(() =>
+                var serialize = t % 2 == 0;
+                threads[t] = new Thread(() =>
                 {
-                    for (int i = 0; i < 20; i++)
+                    start.Wait();
+                    for (int i = 0; i < 25; i++)
                     {
                         try
                         {
-                            var packet = new EchoPacket { Text = $"msg{i}" };
-                            peer.SerializeAndEncrypt(packet);
+                            if (serialize)
+                            {
+                                var (segment, error) = peer.SerializeAndEncrypt(new EchoPacket { Text = $"msg{i}" });
+                                if (segment.HasValue) segment.Value.Release();
+                                else Assert.True(error != PacketError.None, "a failed serialize must say why");
+                            }
+                            else
+                            {
+                                var wire = new byte[] { 0x03, 0x00, (byte)'h', (byte)'i' };
+                                var segment = new Segment(1, wire, _ => Interlocked.Increment(ref released));
+                                peer.DecryptAndDeserialize(segment);
+                            }
                         }
-                        catch { }
+                        catch (Exception ex) { faults.Enqueue(ex); }
                     }
                 });
-                var t2 = System.Threading.Tasks.Task.Run(() =>
-                {
-                    for (int i = 0; i < 20; i++)
-                    {
-                        try
-                        {
-                            var wireData = new byte[] { 0x03, 0x00, (byte)'h', (byte)'i' };
-                            var segment = new Segment(1, wireData, _ => { });
-                            peer.DecryptAndDeserialize(segment);
-                        }
-                        catch { }
-                    }
-                });
-                await System.Threading.Tasks.Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(5));
+                threads[t].IsBackground = true;
+                threads[t].Start();
             }
-            catch (Exception e)
-            {
-                Assert.Fail($"Concurrent serialize/deserialize threw: {e.Message}");
-            }
+            start.Set();
+            foreach (var t in threads) t.Join(TimeSpan.FromSeconds(15));
+
+            Assert.True(faults.IsEmpty,
+                $"concurrent use of one peer faulted: {faults.FirstOrDefault()?.GetType().Name}: {faults.FirstOrDefault()?.Message}");
+            // Every decode attempt owns exactly one segment and the decode path always
+            // releases it — success, unknown id, or malformed frame.
+            Assert.True(Volatile.Read(ref released) == 50,
+                $"each decoded segment must be released exactly once (got {Volatile.Read(ref released)} of 50)");
 
             peer.Dispose();
         }
-
         [Fact]
-        public async Task PacketRegistry_ConcurrentRegistration_NoDuplicate()
+        public void PacketRegistry_ConcurrentRegistration_SameId_ExactlyOneWins()
         {
             var registry = new PacketRegistry();
+            const ushort contested = 0x1234;
+            const int racers = 8;
 
-            try
-            {
-                var t1 = System.Threading.Tasks.Task.Run(() =>
-                {
-                    for (ushort i = 0x1000; i < 0x1020; i++)
-                        try { registry.RegisterHandler<EchoPacket>(i, null!, _ => _ => { }); } catch { }
-                });
-                var t2 = System.Threading.Tasks.Task.Run(() =>
-                {
-                    for (ushort i = 0x2000; i < 0x2020; i++)
-                        try { registry.RegisterHandler<EchoPacket>(i, null!, _ => _ => { }); } catch { }
-                });
-                await System.Threading.Tasks.Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch (Exception e)
-            {
-                Assert.Fail($"Concurrent registration threw: {e.Message}");
-            }
+            var start = new ManualResetEventSlim();
+            var wins = 0;
+            var rejected = 0;
+            var faults = new ConcurrentQueue<Exception>();
 
-            // Verify no exceptions and registrations succeeded
-            Assert.True(true);
+            var threads = new Thread[racers];
+            for (int i = 0; i < racers; i++)
+            {
+                threads[i] = new Thread(() =>
+                {
+                    start.Wait();
+                    try
+                    {
+                        registry.RegisterHandler<EchoPacket>(contested, null!, _ => _ => { });
+                        Interlocked.Increment(ref wins);
+                    }
+                    catch (InvalidOperationException) { Interlocked.Increment(ref rejected); }
+                    catch (Exception ex) { faults.Enqueue(ex); }
+                });
+                threads[i].IsBackground = true;
+                threads[i].Start();
+            }
+            start.Set();
+            foreach (var t in threads) t.Join(TimeSpan.FromSeconds(10));
+
+            Assert.True(faults.IsEmpty,
+                $"registration surfaced an unexpected fault: {faults.FirstOrDefault()?.GetType().Name}: {faults.FirstOrDefault()?.Message}");
+            Assert.True(Volatile.Read(ref wins) == 1,
+                $"exactly one registration may take the id, got {wins} wins and {rejected} rejections");
+            Assert.True(Volatile.Read(ref rejected) == racers - 1,
+                $"every loser must be told the id is taken: {rejected} of {racers - 1}");
+
+            // And the table is consistent afterwards: the id is held, not half-written.
+            Assert.Throws<InvalidOperationException>(
+                () => registry.RegisterHandler<EchoPacket>(contested, null!, _ => _ => { }));
         }
 
         #endregion
@@ -1457,7 +1641,7 @@ namespace DunePresentation.Tests
         {
             public ushort PacketId => 0x0099;
             public int PacketSize { get; set; }
-            public Segment segment { get; set; }
+            public Segment Segment { get; set; }
 
             public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
             {
@@ -1479,7 +1663,7 @@ namespace DunePresentation.Tests
         {
             public ushort PacketId => 0x0098;
             public int PacketSize { get; set; }
-            public Segment segment { get; set; }
+            public Segment Segment { get; set; }
 
             public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
             {
@@ -1509,7 +1693,7 @@ namespace DunePresentation.Tests
 
             public ushort PacketId => 0x009A;
             public int PacketSize { get; set; }
-            public Segment segment { get; set; }
+            public Segment Segment { get; set; }
 
             public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
             {
@@ -1520,6 +1704,104 @@ namespace DunePresentation.Tests
             {
                 return true;
             }
+        }
+
+        #endregion
+
+        #region Accepted-connection ownership (PeerServer hand-off)
+
+        /// <summary>
+        /// An accepted connection with nobody to take it must be closed, not dropped.
+        /// The peer that would have carried it owns the socket, its transport, both
+        /// segment pools and two event objects — handing it to no subscriber leaked all
+        /// of that once per arriving connection, which on a stopping server is every
+        /// connection that keeps arriving after the stop.
+        /// </summary>
+        [Fact]
+        public void PeerServer_AcceptWithNoTaker_ClosesTheConnectionInsteadOfLeakingIt()
+        {
+            var connector = new MockServerConnector();
+            using var server = new global::DunePresentation.Peer.PeerServer(new PacketRegistry(), server: connector);
+
+            connector.SimulateClientConnected();
+
+            var connection = Assert.IsType<MockConnection>(connector.LastConnection);
+            Assert.True(connection.Disposed, "an untaken accepted connection must be closed");
+        }
+
+        /// <summary>
+        /// The other side of the same rule: when there IS a taker, the hand-off must not
+        /// close what it just handed over — the taker owns the connection from that call
+        /// onwards.
+        /// </summary>
+        [Fact]
+        public void PeerServer_TakenPeer_IsNotClosedByTheHandoff()
+        {
+            var connector = new MockServerConnector();
+            using var server = new global::DunePresentation.Peer.PeerServer(new PacketRegistry(), server: connector);
+
+            IPeer? delivered = null;
+            server.OnPeerConnected += p => delivered = p;
+
+            connector.SimulateClientConnected();
+
+            Assert.NotNull(delivered);
+            Assert.False(((MockConnection)connector.LastConnection!).Disposed, "the taker owns the connection now");
+            delivered!.Dispose();
+        }
+
+        /// <summary>
+        /// The regression this pins: the delivery read the <c>OnPeerConnected</c> field
+        /// twice, so an unhook landing between the null test and the call made the handler
+        /// throw on the socket-completion thread — uncatchable, so the process died. The
+        /// delivery now snapshots the slot once, and every interleaving has an owner:
+        /// either the peer was handed out, or the connection was closed.
+        /// </summary>
+        [Fact]
+        public void PeerServer_DisposalRacingDelivery_NeverThrows_AndAlwaysAnOwner()
+        {
+            var connector = new MockServerConnector();
+            var registry = new PacketRegistry();
+            var faults = new ConcurrentQueue<Exception>();
+            var untaken = 0;
+            var taken = 0;
+
+            for (int i = 0; i < 3000; i++)
+            {
+                var server = new global::DunePresentation.Peer.PeerServer(registry, server: connector);
+                IPeer? handed = null;
+                server.OnPeerConnected += p => handed = p;
+
+                var iteration = i;
+                var delivering = new Thread(() =>
+                {
+                    try { connector.SimulateClientConnected(); }
+                    catch (Exception ex) { faults.Enqueue(new Exception($"iteration {iteration}", ex)); }
+                });
+                delivering.Start();
+
+                server.Dispose();              // unhook racing the delivery — the old crash window
+                delivering.Join(TimeSpan.FromSeconds(10));
+
+                var connection = (MockConnection)connector.LastConnection!;
+                if (handed != null)
+                {
+                    Interlocked.Increment(ref taken);
+                    handed.Dispose();
+                }
+                else
+                {
+                    Interlocked.Increment(ref untaken);
+                    Assert.True(connection.Disposed,
+                        $"iteration {i}: the connection was neither handed out nor closed");
+                }
+            }
+
+            Assert.True(faults.IsEmpty,
+                $"the racing hand-off threw: {faults.FirstOrDefault()?.InnerException?.GetType().Name}: {faults.FirstOrDefault()?.InnerException?.Message}");
+            // If the unhook never won a single round the test proved nothing.
+            Assert.True(untaken > 0, "the unhook never beat the delivery — the window was never exercised");
+            Assert.True(taken > 0, "the delivery never beat the unhook — the window was never exercised");
         }
 
         #endregion

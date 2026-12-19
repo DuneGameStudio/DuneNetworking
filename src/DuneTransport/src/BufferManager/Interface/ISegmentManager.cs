@@ -4,7 +4,7 @@ using DuneTransport.Transport.Interface;
 namespace DuneTransport.BufferManager.Interface
 {
     /// <summary>
-    /// Contract for objects that own a <see cref="Segment"/> during serialization or deserialization.
+    /// Contract for objects that own a <see cref="BufferManager.Segment"/> during serialization or deserialization.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -22,13 +22,13 @@ namespace DuneTransport.BufferManager.Interface
     public interface ISegmentManager
     {
         /// <summary>
-        /// The current <see cref="Segment"/> associated with this instance.
+        /// The slot this instance currently owns, as a <see cref="BufferManager.Segment"/>.
         /// </summary>
         /// <remarks>
         /// Set during <see cref="Serialize"/> (reserve) or by the transport during receive.
         /// Cleared or released after the operation completes.
         /// </remarks>
-        Segment segment { get; set; }
+        Segment Segment { get; set; }
 
         /// <summary>
         /// The total serialized size of the packet, including any framing headers.
@@ -41,7 +41,7 @@ namespace DuneTransport.BufferManager.Interface
         /// <returns><c>true</c> if serialization succeeded; otherwise <c>false</c>.</returns>
         /// <remarks>
         /// <para>
-        /// Implementations should write to <see cref="segment"/> and set <see cref="PacketSize"/> to
+        /// Implementations should write to <see cref="ISegmentManager.Segment"/> and set <see cref="PacketSize"/> to
         /// the total number of bytes written (including any framing the implementor owns). On a
         /// <c>false</c> return, <see cref="Serialize"/> releases the segment automatically.
         /// </para>
@@ -101,7 +101,7 @@ namespace DuneTransport.BufferManager.Interface
         ///   <item>Reserve a segment from <paramref name="transport"/>.</item>
         ///   <item>Call <see cref="OnSerialize"/> to write packet data into the segment.</item>
         ///   <item>If serialization fails, release the segment and return <see cref="SerializeResult.SerializeFailed"/>.</item>
-        ///   <item>On success, return <see cref="SerializeResult.Ok"/>. Ownership of <see cref="segment"/> transfers to
+        ///   <item>On success, return <see cref="SerializeResult.Ok"/>. Ownership of <see cref="ISegmentManager.Segment"/> transfers to
         ///   the caller, which is responsible for any framing/encryption and for handing the
         ///   segment to the transport.</item>
         /// </list>
@@ -121,11 +121,11 @@ namespace DuneTransport.BufferManager.Interface
             if (!transport.TryReserveSendPacket(out Segment newSegment))
                 return SerializeResult.PoolExhausted;
 
-            segment = newSegment;
+            Segment = newSegment;
 
             if (!OnSerialize())
             {
-                segment.Release();
+                Segment.Release();
                 return SerializeResult.SerializeFailed;
             }
 
@@ -157,10 +157,10 @@ namespace DuneTransport.BufferManager.Interface
         /// </remarks>
         DeserializeResult Deserialize(Action<Segment, int>? beforeDeserialize = null)
         {
-            beforeDeserialize?.Invoke(segment, PacketSize);
+            beforeDeserialize?.Invoke(Segment, PacketSize);
 
             bool result = OnDeserialize();
-            segment.Release();
+            Segment.Release();
             return result ? DeserializeResult.Ok : DeserializeResult.DeserializeFailed;
         }
     }

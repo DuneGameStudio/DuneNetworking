@@ -31,6 +31,12 @@ namespace DuneTransport.BufferManager
         public int SegmentCount => segmentCount;
 
         /// <summary>The number of currently free (available) segments.</summary>
+        /// <remarks>
+        /// A diagnostics read, not a hot-path one: the underlying queue takes locks to count itself,
+        /// because a concurrent pool has no single instant at which "free" is a defined number. The
+        /// transport never consults it — exhaustion is discovered by a reservation failing, which is
+        /// both exact and free — so anything reading this is a test or a dashboard.
+        /// </remarks>
         public int FreeCount => freeSegments.Count;
 
         /// <summary>The size of one slot, in bytes (backing array size divided by the segment count).</summary>
@@ -44,6 +50,23 @@ namespace DuneTransport.BufferManager
 
         /// <summary>Allocation state per segment: 0 = free, 1 = allocated (accessed via <see cref="Interlocked"/>).</summary>
         readonly int[] isAllocated;
+
+        /// <summary>
+        /// The single release callback handed to every segment this pool rents out.
+        /// </summary>
+        /// <remarks>
+        /// It is one object, made once, and shared for the pool's whole life — and that is the
+        /// point, not a style preference. <see cref="Action{T}"/> over an instance method is a
+        /// closed delegate: it has to carry this pool with it, so writing
+        /// <c>segment.ReleaseMemoryCallback = ReleaseMemory</c> in the reservation path builds a
+        /// fresh 64-byte object on every single rental, which is once per sent packet and twice
+        /// per received one (header, then payload) — garbage on the thread that is supposed to do
+        /// nothing but move bytes, and a steady allocation rate multiplied by every connection the
+        /// process holds. It also hides from a casual microbenchmark, because a delegate over a
+        /// <i>static</i> method is cached by the compiler and costs nothing: the cost is specific
+        /// to the closed-over instance, which is exactly what a pool is.
+        /// </remarks>
+        readonly Action<int> releaseCallback;
 
         /// <summary>
         /// Creates a segmented buffer pool.
@@ -66,6 +89,7 @@ namespace DuneTransport.BufferManager
 
             freeSegments = new ConcurrentQueue<int>();
             isAllocated = new int[segmentCount + 1];
+            releaseCallback = ReleaseMemory;
 
             for (int i = 1; i <= segmentCount; i++)
                 freeSegments.Enqueue(i);
@@ -94,7 +118,8 @@ namespace DuneTransport.BufferManager
 
             int segmentStart = (segmentIndex - 1) * segmentSize;
             segment.SegmentIndex = segmentIndex;
-            segment.ReleaseMemoryCallback = ReleaseMemory;
+            // The shared callback, never a fresh delegate: see releaseCallback.
+            segment.ReleaseMemoryCallback = releaseCallback;
             Memory<byte> full = data.AsMemory(segmentStart, segmentSize);
             segment.Memory = full;
             segment.FullSlot = full;
@@ -129,6 +154,5 @@ namespace DuneTransport.BufferManager
 
             freeSegments.Enqueue(segmentNumber);
         }
-
     }
 }

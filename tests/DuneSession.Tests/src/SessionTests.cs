@@ -418,7 +418,7 @@ namespace DuneSession.Tests
         // --- Concurrency Tests ---
 
         [Fact]
-        public void Connection_DisconnectAsync_RacingWithDispose()
+        public async Task Connection_DisconnectAsync_RacingWithDispose()
         {
             using var pair = MakeSocketPair();
             var conn = new Connection(pair.Client);
@@ -435,7 +435,12 @@ namespace DuneSession.Tests
                 for (int i = 0; i < 5; i++)
                     conn.Dispose();
             });
-            System.Threading.Tasks.Task.WhenAll(t1, t2).Wait(3000);
+            // Bounded, and the bound is asserted. `Wait(3000)` returns false on a timeout and says
+            // nothing about it, and a test that walks on after a teardown that never finished still
+            // reads IsDisposed from whichever half got there — a green result that proved only that
+            // Dispose exists. WaitAsync throws on both outcomes it should not swallow: a fault from
+            // either thread, and a race that did not settle.
+            await System.Threading.Tasks.Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(30));
 
             Assert.True(conn.Transport.IsDisposed);
         }
@@ -461,27 +466,66 @@ namespace DuneSession.Tests
                 int failures = 0;
                 connector.OnAcceptFailed += _ => Interlocked.Increment(ref failures);
 
+                // Both bodies record what they threw instead of letting it fault the task:
+                // when the pair does not finish, the exception is the whole story (a start
+                // that escapes with the accept slot claimed leaves the close spinning on it),
+                // and a faulted task whose exception nobody printed hides exactly that.
+                string? escape1 = null, escape2 = null;
                 var t1 = System.Threading.Tasks.Task.Run(() =>
                 {
-                    for (int k = 0; k < 5; k++)
-                        connector.AcceptConnection();
+                    try
+                    {
+                        for (int k = 0; k < 5; k++)
+                            connector.AcceptConnection();
+                    }
+                    catch (Exception ex) { escape1 = ex.ToString(); }
                 });
                 var t2 = System.Threading.Tasks.Task.Run(() =>
                 {
-                    for (int k = 0; k < 4; k++)
-                        connector.StopListening();
-                    connector.Dispose();
+                    try
+                    {
+                        for (int k = 0; k < 4; k++)
+                            connector.StopListening();
+                        connector.Dispose();
+                    }
+                    catch (Exception ex) { escape2 = ex.ToString(); }
                 });
 
                 // An escape (the removed ObjectDisposedException from the issue)
-                // faults a task and rethrows here.
-                await System.Threading.Tasks.Task.WhenAll(t1, t2)
-                    .WaitAsync(TimeSpan.FromSeconds(10));
+                // faults a task and rethrows here. If this wait is what expires, the
+                // iteration number and the connector's own state say which call is stuck
+                // — a close holding for a claim nobody owns is the failure being hunted,
+                // and a bare "the operation has timed out" does not let anyone see it.
+                try
+                {
+                    await System.Threading.Tasks.Task.WhenAll(t1, t2)
+                        .WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new TimeoutException(
+                        $"iteration {i}: AcceptConnection/StopListening had not both returned "
+                        + $"after 10s (t1={t1.Status}, t2={t2.Status}, listening={connector.IsListening}, "
+                        + $"accept pending={connector.IsAcceptPending})\n"
+                        + $"  AcceptConnection threw: {escape1 ?? "nothing"}\n"
+                        + $"  StopListening/Dispose threw: {escape2 ?? "nothing"}", ex);
+                }
 
                 // Let any aborted in-flight accept settle, then assert the
                 // contract: nothing armed, nothing fired on the way down.
-                await WaitFor(() => !connector.IsAcceptPending, TimeSpan.FromSeconds(5));
+                try
+                {
+                    await WaitFor(() => !connector.IsAcceptPending, TimeSpan.FromSeconds(5));
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new TimeoutException(
+                        $"iteration {i}: the accept slot still reads armed 5s after Dispose "
+                        + $"(listening={connector.IsListening}) — an accept was claimed and never settled", ex);
+                }
                 Assert.Equal(0, failures);
+                Assert.True(escape1 is null, $"iteration {i}: AcceptConnection escaped with: {escape1}");
+                Assert.True(escape2 is null, $"iteration {i}: the close escaped with: {escape2}");
             }
         }
 
@@ -701,7 +745,7 @@ namespace DuneSession.Tests
 
             // The real SocketAsyncEventArgs the connector uses for accepts.
             var acceptEA = (SocketAsyncEventArgs)typeof(ServerConnector)
-                .GetField("acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
+                .GetField("_acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
 
             // The real private ProcessAccept(SocketAsyncEventArgs e) method.
             var processAccept = typeof(ServerConnector)
@@ -765,7 +809,7 @@ namespace DuneSession.Tests
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var acceptEventArgs = (SocketAsyncEventArgs)typeof(ServerConnector)
-                .GetField("acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
+                .GetField("_acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
             var acceptOutcome = new TaskCompletionSource<SocketError>();
             acceptEventArgs.Completed += (_, e) => acceptOutcome.TrySetResult(e.SocketError);
 
@@ -782,7 +826,7 @@ namespace DuneSession.Tests
             // A delivery (the rare race where the callback won the stop) hands
             // ownership to the test: dispose it, which ends the read below.
             if (tcs.Task.IsCompleted)
-                tcs.Task.Result.Dispose();
+                (await tcs.Task).Dispose();   // already completed, so this is not a wait
 
             var buf = new byte[16];
             var readDone = new TaskCompletionSource<bool>();
@@ -845,7 +889,7 @@ namespace DuneSession.Tests
             // The real SocketAsyncEventArgs the connector uses for accepts, and the
             // real private ProcessAccept (same idiom as the error-completion test above).
             var acceptEA = (SocketAsyncEventArgs)typeof(ServerConnector)
-                .GetField("acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
+                .GetField("_acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
             var processAccept = typeof(ServerConnector).GetMethod("ProcessAccept", NonPubInstance)!;
 
             // A completed, successful accept carrying a live socket — then stop the
@@ -920,7 +964,7 @@ namespace DuneSession.Tests
             // The connector's socket is closed by the catch — not left open.
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(ServerConnector).GetField("socket", NonPubInstance);
+            var socketField = typeof(ServerConnector).GetField("_socket", NonPubInstance);
             var internalSocket = (Socket)socketField!.GetValue(connector)!;
             Assert.Throws<ObjectDisposedException>(
                 () => internalSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1));
@@ -1287,7 +1331,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(ServerConnector).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(ServerConnector).GetField("_socket", NonPubInstance)!;
             var rng = new Random(42);
 
             for (int i = 0; i < 50; i++)
@@ -1351,7 +1395,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(ServerConnector).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(ServerConnector).GetField("_socket", NonPubInstance)!;
             var rng = new Random(42);
 
             for (int i = 0; i < 50; i++)
@@ -1409,7 +1453,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(ServerConnector).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(ServerConnector).GetField("_socket", NonPubInstance)!;
             var rng = new Random(42);
 
             for (int i = 0; i < 50; i++)
@@ -1565,7 +1609,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(ClientConnector).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(ClientConnector).GetField("_socket", NonPubInstance)!;
 
             // Refused loopback port: fails fast, so the raced windows (guard→socket,
             // socket→operation start) are exercised at high frequency.
@@ -1622,7 +1666,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(Connection).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(Connection).GetField("_socket", NonPubInstance)!;
 
             // Probe for a free port, then start a real listener on it.
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -1724,7 +1768,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(Connection).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(Connection).GetField("_socket", NonPubInstance)!;
             var rng = new Random(42);
 
             for (int i = 0; i < 50; i++)
@@ -1822,7 +1866,7 @@ namespace DuneSession.Tests
         {
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-            var socketField = typeof(Connection).GetField("socket", NonPubInstance)!;
+            var socketField = typeof(Connection).GetField("_socket", NonPubInstance)!;
             var rng = new Random(42);
 
             for (int i = 0; i < 300; i++)
@@ -2098,6 +2142,105 @@ namespace DuneSession.Tests
         }
 
         // --- Helper ---
+        /// <summary>
+        /// A connector asked to connect again after each delivery: forty attempts, forty
+        /// connections delivered, each one replacing (and disposing) the one before it.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// This is the path that touches the per-attempt <see cref="SocketAsyncEventArgs"/>
+        /// lifecycle, which is what ProcessConnect's ordering fix is about: an attempt's event
+        /// object goes back to the runtime's cache when it is disposed, and the next attempt's
+        /// <c>new SocketAsyncEventArgs()</c> can borrow that same instance — so reading
+        /// <c>SocketError</c> or <c>ConnectSocket</c> after the dispose can read the *next*
+        /// attempt's operation, and a null <c>ConnectSocket</c> handed to
+        /// <c>new Connection(...)</c> trips on that constructor's first statement,
+        /// <c>socket.Connected</c>, on a completion thread where nothing above it can catch.
+        /// </para>
+        /// <para>
+        /// Said plainly, because a test should not claim more than it proves: the window that
+        /// fix closes is a handful of instructions wide and this loop cannot aim at it, so
+        /// this is not a reproduction and would not have caught the old ordering. What it does
+        /// guarantee is that repeated attempts, repeated replacement of the previous
+        /// connection, and repeated release-and-borrow of the event object keep working end to
+        /// end — the code the fix touches, exercised rather than assumed.
+        /// </para>
+        /// </remarks>
+        [Fact]
+        public async Task ClientConnector_BackToBackReconnects_DeliverEveryConnection()
+        {
+            var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Listen(64);
+            int port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+
+            var accepted = new List<Socket>();
+            var acceptedGate = new object();
+            var acceptLoop = Task.Run(() =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var peer = listener.Accept();
+                        lock (acceptedGate) accepted.Add(peer);
+                    }
+                }
+                catch (SocketException) { }   // the listener is closed when the test is done
+            });
+
+            const int rounds = 40;
+            var delivered = new List<IConnection>();
+            var gate = new object();
+            var stalled = new List<string>();
+            var connector = new ClientConnector();
+            connector.OnConnected += c => { lock (gate) delivered.Add(c); };
+
+            try
+            {
+                for (int round = 0; round < rounds; round++)
+                {
+                    int expected = round + 1;
+                    if (!connector.TryConnect("127.0.0.1", port, out SocketError err))
+                    {
+                        stalled.Add($"round {round}: the start was refused with {err}");
+                        break;
+                    }
+
+                    try
+                    {
+                        await WaitFor(() => { lock (gate) return delivered.Count >= expected; },
+                            TimeSpan.FromSeconds(5));
+                    }
+                    catch (TimeoutException)
+                    {
+                        stalled.Add($"round {round}: no delivery within 5 s");
+                        break;
+                    }
+
+                    // Release the connector to accept the next attempt, and with it return this
+                    // attempt's event object to the cache the next one borrows.
+                    IConnection current;
+                    lock (gate) current = delivered[delivered.Count - 1];
+                    current.Dispose();
+                }
+            }
+            finally
+            {
+                connector.Dispose();
+                lock (acceptedGate) foreach (var peer in accepted) peer.Dispose();
+                listener.Dispose();
+                try { await acceptLoop; } catch (SocketException) { }
+            }
+
+            Assert.Empty(stalled);
+            lock (gate)
+            {
+                Assert.Equal(rounds, delivered.Count);
+                Assert.All(delivered, c => Assert.NotNull(c.Transport));
+            }
+        }
+
         private static async Task WaitFor(Func<bool> condition, TimeSpan timeout)
         {
             var start = DateTime.UtcNow;

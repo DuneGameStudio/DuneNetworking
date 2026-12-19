@@ -17,7 +17,7 @@ namespace DunePresentation.Packet.Interfaces
     /// presentation header — the header itself is written by the peer's send
     /// pipeline, not by the packet. The OnSerialize/OnDeserialize default
     /// implementations bridge the field methods to the segment lifecycle and
-    /// maintain <see cref="PacketSize"/> (header included).
+    /// maintain <see cref="ISegmentManager.PacketSize"/> (header included).
     /// </para>
     /// </remarks>
     public interface IPacket : ISegmentManager
@@ -43,17 +43,24 @@ namespace DunePresentation.Packet.Interfaces
         /// <inheritdoc cref="ISegmentManager.OnSerialize"/>
         bool ISegmentManager.OnSerialize()
         {
-            WriteFieldsToBuffer(segment.Memory.Span.Slice(PresentationHeader.Size), out int bytesWritten);
+            WriteFieldsToBuffer(Segment.Memory.Span.Slice(PresentationHeader.Size), out int bytesWritten);
             PacketSize = PresentationHeader.Size + bytesWritten;
             return true;
         }
 
         /// <inheritdoc cref="ISegmentManager.OnDeserialize"/>
+        /// <remarks>
+        /// <see cref="ISegmentManager.PacketSize"/> is trusted to be at least
+        /// <see cref="PresentationHeader.Size"/>, which is what makes <c>userLen</c> a length
+        /// rather than a negative number: a frame too short to carry the header is refused as
+        /// <see cref="Packet.PacketError.ProtocolViolation"/> by the peer before this runs, so a
+        /// shorter value here would mean a caller bypassed that path.
+        /// </remarks>
         bool ISegmentManager.OnDeserialize()
         {
             int userLen = PacketSize - PresentationHeader.Size;
             return ReadFieldsFromBuffer(
-                segment.Memory.Span.Slice(PresentationHeader.Size, userLen), userLen);
+                Segment.Memory.Span.Slice(PresentationHeader.Size, userLen), userLen);
         }
     }
 }

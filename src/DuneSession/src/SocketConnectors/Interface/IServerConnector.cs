@@ -34,8 +34,24 @@ namespace DuneSession.SocketConnectors.Interface
         /// Raised when a client connection is successfully accepted.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// The <see cref="IConnection"/> provides access to the underlying <see cref="DuneTransport.Transport.Interface.ITransport"/>
         /// for communication with the connected client.
+        /// </para>
+        /// <para>
+        /// Ownership moves by the call: the connection is this subscriber's to dispose
+        /// from the moment the handler is entered, and an accepted socket the subscriber
+        /// does not take is closed by the listener instead. An accepted socket is never
+        /// handed to nobody and left open, and never handed out twice.
+        /// </para>
+        /// <para>
+        /// A listener that is being torn down silences the hand-off it has not yet made.
+        /// One that was already in the act of handing off can still reach this handler
+        /// after <see cref="IDisposable.Dispose"/> returned — closing a listener does not
+        /// wait on application code, by design — so a subscriber that has begun its own
+        /// teardown must re-validate that fact and dispose what it is handed rather than
+        /// assume the close could not have missed it.
+        /// </para>
         /// </remarks>
         event Action<IConnection>? OnClientConnected;
 

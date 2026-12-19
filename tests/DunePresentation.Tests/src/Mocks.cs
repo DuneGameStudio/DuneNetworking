@@ -19,7 +19,10 @@ namespace DunePresentation.Tests
         public bool IsConnected { get; set; } = true;
         public bool IsDisposed { get; private set; }
         public bool ReceiveArmed => false;
+        public bool IsContinuousReceive { get; private set; }
+        public int ContinuousArmCount { get; private set; }
         public bool SendArmed => false;
+        public int MaxPacketSize { get; set; } = ushort.MaxValue;
         public bool ReceiveCalled { get; private set; }
         public int ReceiveCallCount { get; private set; }
         public bool SendCalled { get; private set; }
@@ -33,17 +36,33 @@ namespace DunePresentation.Tests
         public event Action<ITransport, Segment>? OnPacketReceived;
         public event Action<ITransport, TransportError>? OnPacketReceiveFailed;
 
-        public void ReceiveAsync()
+        public TransportError ReceiveAsync()
         {
             ReceiveCalled = true;
             ReceiveCallCount++;
+            return TransportError.None; // accepted: this stand-in always takes the attempt
         }
 
-        public void SendAsync(Segment packet, int packetSize)
+        public TransportError ReceiveContinuousAsync()
+        {
+            ContinuousArmCount++;
+            IsContinuousReceive = true;
+            return ReceiveAsync();
+        }
+
+        public bool StopContinuousReceive()
+        {
+            bool wasOn = IsContinuousReceive;
+            IsContinuousReceive = false;
+            return wasOn;
+        }
+
+        public TransportError SendAsync(Segment packet, int packetSize)
         {
             SendCalled = true;
             LastSentSegment = packet;
             LastSentSize = packetSize;
+            return TransportError.None;
         }
 
         public bool TryReserveSendPacket(out Segment segment)
@@ -205,7 +224,19 @@ namespace DunePresentation.Tests
             IsAcceptPending = false;
             var conn = new MockConnection(new MockTransport { IsConnected = true });
             LastConnection = conn;
-            OnClientConnected?.Invoke(conn);
+
+            // And it mirrors the real connector's ownership rule: one read of the slot,
+            // and with no owner the accepted socket is closed instead of handed to
+            // nobody (ServerConnector.CloseOrphanedAccept). A mock that skipped this
+            // would report an owned-but-unclosed connection that the product cannot
+            // produce, which is how a test ends up asserting a fiction.
+            var taker = OnClientConnected;
+            if (taker == null)
+            {
+                conn.Dispose();
+                return;
+            }
+            taker(conn);
         }
 
         public void SimulateAcceptFailed()
@@ -229,20 +260,32 @@ namespace DunePresentation.Tests
         public bool SimulateDecryptThrow { get; set; }
         public bool SimulateEncryptThrow { get; set; }
 
-        public void Encrypt(ReadOnlySpan<byte> data, Span<byte> encrypted)
+        /// <summary>Report the failure the way <see cref="IPacketEncryptor"/> asks for it: return
+        /// <c>false</c> and keep the buffer, instead of throwing.</summary>
+        public bool SimulateEncryptFailure { get; set; }
+        /// <summary>Inbound counterpart of <see cref="SimulateEncryptFailure"/>.</summary>
+        public bool SimulateDecryptFailure { get; set; }
+
+        public bool Encrypt(ReadOnlySpan<byte> data, Span<byte> encrypted)
         {
             EncryptCalled = true;
             if (SimulateEncryptThrow)
                 throw new InvalidOperationException("Encrypt failed");
+            if (SimulateEncryptFailure)
+                return false;
             data.CopyTo(encrypted);
+            return true;
         }
 
-        public void Decrypt(ReadOnlySpan<byte> encrypted, Span<byte> data)
+        public bool Decrypt(ReadOnlySpan<byte> encrypted, Span<byte> data)
         {
             DecryptCalled = true;
             if (SimulateDecryptThrow)
                 throw new InvalidOperationException("Decrypt failed");
+            if (SimulateDecryptFailure)
+                return false;
             encrypted.CopyTo(data);
+            return true;
         }
     }
 }

@@ -8,7 +8,6 @@ using DuneSession.SocketConnectors;
 using DuneSession.SocketConnectors.Interface;
 using DuneTransport.Transport;
 
-
 namespace DunePresentation.Peer
 {
     /// <summary>
@@ -40,12 +39,17 @@ namespace DunePresentation.Peer
         /// <summary>Dispose guard: 0 = active, 1 = disposed.</summary>
         private int _disposed;
 
+        /// <summary>Backlog the internally created connector listens with.</summary>
+        private const int DefaultListenBacklog = 128;
+
         /// <inheritdoc />
         public bool IsListening => _serverConnector.IsListening;
 
         // Subscribers run on socket-completion threads and must not throw:
         // a throw escapes the completion callback and crashes the process.
+        /// <inheritdoc />
         public event Action<IPeer>? OnPeerConnected;
+        /// <inheritdoc />
         public event Action<SocketError>? OnAcceptFailed;
 
         /// <summary>
@@ -61,7 +65,7 @@ namespace DunePresentation.Peer
             _packetRegistry = packetRegistry ?? throw new ArgumentNullException(nameof(packetRegistry));
             _encryptorFactory = encryptorFactory;
 
-            _serverConnector = server ?? new ServerConnector(128, options);
+            _serverConnector = server ?? new ServerConnector(DefaultListenBacklog, options);
             _serverConnector.OnClientConnected += HandleClientConnected;
             _serverConnector.OnAcceptFailed += RelayAcceptFailed;
         }
@@ -80,16 +84,47 @@ namespace DunePresentation.Peer
 
         /// <summary>
         /// Connector event handler: creates a <see cref="Peer"/> for the accepted
-        /// connection and raises <see cref="OnPeerConnected"/>. Runs on the
+        /// connection and hands it to <see cref="OnPeerConnected"/>. Runs on the
         /// socket-completion thread — a throw from the encryptor factory or a
         /// subscriber escapes the connector's completion callback and crashes the
         /// process, so neither may throw.
         /// </summary>
+        /// <remarks>
+        /// <para>
+        /// An accepted connection always has exactly one owner, and this method is where
+        /// that owner is chosen. If there is no taker — the server is being stopped or
+        /// disposed while a connection arrives — the connection is closed here. Handing a
+        /// fresh peer to nobody used to leak the whole stack that rides on the socket (the
+        /// peer's connection, its transport, both segment pools, two event objects) with
+        /// nobody ever releasing it, once per arriving connection.
+        /// </para>
+        /// <para>
+        /// The connector one layer down already refuses to deliver when it has no
+        /// subscriber and closes the socket instead; this is the same rule continued, so
+        /// "nobody is listening" means "close it", never "drop it".
+        /// </para>
+        /// </remarks>
         private void HandleClientConnected(IConnection connection)
         {
+            // One read of the slot for both the decision and the delivery: Dispose
+            // unhooks this handler, and a second read could find a handler that the
+            // unhook removed (which is how the delivery used to throw on the completion
+            // thread).
+            var taker = OnPeerConnected;
+
+            if (taker == null || Volatile.Read(ref _disposed) != 0)
+            {
+                connection.Dispose();
+                return;
+            }
+
+            // Only now pay for per-connection state: an untaken connection gets no
+            // encryptor it could never use.
             IPacketEncryptor? encryptor = _encryptorFactory?.Invoke();
             IPeer peer = new Peer(connection, _packetRegistry, encryptor);
-            OnPeerConnected?.Invoke(peer);
+
+            // Ownership transfers to the taker on this call, and nowhere else.
+            taker(peer);
         }
 
         /// <summary>
@@ -104,7 +139,7 @@ namespace DunePresentation.Peer
         /// </summary>
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
             _serverConnector.OnClientConnected -= HandleClientConnected;
             _serverConnector.OnAcceptFailed -= RelayAcceptFailed;

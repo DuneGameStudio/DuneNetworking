@@ -8,7 +8,6 @@ using DuneSession.SocketConnectors;
 using DuneSession.SocketConnectors.Interface;
 using DuneTransport.Transport;
 
-
 namespace DunePresentation.Peer
 {
     /// <summary>
@@ -45,7 +44,9 @@ namespace DunePresentation.Peer
 
         // Subscribers run on socket-completion threads and must not throw:
         // a throw escapes the completion callback and crashes the process.
+        /// <inheritdoc />
         public event Action<IPeer>? OnPeerConnected;
+        /// <inheritdoc />
         public event Action<SocketError>? OnConnectFailed;
 
         /// <summary>
@@ -72,15 +73,43 @@ namespace DunePresentation.Peer
 
         /// <summary>
         /// Connector event handler: creates a <see cref="Peer"/> for the new connection and
-        /// raises <see cref="OnPeerConnected"/>. Runs on the socket-completion thread — a
-        /// throw from the encryptor factory or a subscriber escapes the connector's
-        /// completion callback and crashes the process, so neither may throw.
+        /// hands it to <see cref="OnPeerConnected"/>. Runs on the socket-completion thread — a
+        /// throw from the encryptor factory or a subscriber escapes the connector's completion
+        /// callback and crashes the process, so neither may throw.
         /// </summary>
+        /// <remarks>
+        /// <para>
+        /// A connection nobody takes is closed here, following the rule the server side of this
+        /// pair already states: an accepted connection always has exactly one owner, and this is
+        /// where it is chosen. Handing a peer to nobody is not a no-op — the peer carries the
+        /// connection, its transport, both segment pools and two event objects, and nothing ever
+        /// releases them afterwards, so every unwanted connection used to leak one whole stack.
+        /// </para>
+        /// <para>
+        /// The same applies to a connection that completes while this client is being disposed:
+        /// the handler is unhooked by <see cref="Dispose"/>, but a delivery already in flight
+        /// would otherwise hand out a peer from a client nobody holds any more. Both cases read
+        /// the slot once, so the decision and the delivery see the same handler — reading it
+        /// twice could deliver into a handler the unhook has already removed.
+        /// </para>
+        /// </remarks>
         private void HandleConnected(IConnection connection)
         {
+            var taker = OnPeerConnected;
+
+            if (taker == null || Volatile.Read(ref _disposed) != 0)
+            {
+                connection.Dispose();
+                return;
+            }
+
+            // Only now pay for the per-connection encryption state: a connection nobody took
+            // would never have used it.
             IPacketEncryptor? encryptor = _encryptorFactory?.Invoke();
             IPeer peer = new Peer(connection, _packetRegistry, encryptor);
-            OnPeerConnected?.Invoke(peer);
+
+            // Ownership transfers to the taker on this call, and nowhere else.
+            taker(peer);
         }
 
         /// <summary>
@@ -96,7 +125,7 @@ namespace DunePresentation.Peer
         /// </summary>
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
             _clientConnector.OnConnected -= HandleConnected;
             _clientConnector.OnConnectFailed -= RelayConnectFailed;
