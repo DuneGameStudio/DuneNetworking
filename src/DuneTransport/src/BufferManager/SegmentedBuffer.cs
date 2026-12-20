@@ -118,7 +118,6 @@ namespace DuneTransport.BufferManager
 
             int segmentStart = (segmentIndex - 1) * segmentSize;
             segment.SegmentIndex = segmentIndex;
-            // The shared callback, never a fresh delegate: see releaseCallback.
             segment.ReleaseMemoryCallback = releaseCallback;
             Memory<byte> full = data.AsMemory(segmentStart, segmentSize);
             segment.Memory = full;
@@ -147,8 +146,6 @@ namespace DuneTransport.BufferManager
             if (segmentNumber < 1 || segmentNumber > segmentCount)
                 throw new ArgumentOutOfRangeException(nameof(segmentNumber));
 
-            // Atomic check-and-clear: if already free (0), return immediately.
-            // Idempotent: the transport relies on this for racing-completion and dispose cleanup paths.
             if (Interlocked.Exchange(ref isAllocated[segmentNumber], 0) == 0)
                 return;
 

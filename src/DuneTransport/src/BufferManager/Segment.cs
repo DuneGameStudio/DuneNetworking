@@ -29,9 +29,6 @@ namespace DuneTransport.BufferManager
         {
             SegmentIndex = segmentIndex;
             Memory = memory;
-            // A hand-constructed segment has no separate whole-slot view: the given
-            // view is treated as the whole slot. The pool overrides FullSlot on
-            // reservation when the two views differ.
             FullSlot = memory;
             ReleaseMemoryCallback = releaseMemoryCallback;
         }

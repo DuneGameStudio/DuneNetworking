@@ -94,9 +94,6 @@ namespace DunePresentation.Tests
             }
         }
 
-        // ------------------------------------------------------------------
-        // The model
-        // ------------------------------------------------------------------
 
         /// <summary>What the format says a payload of these bytes is worth.</summary>
         private static PacketError Model(byte[] payload)
@@ -109,16 +106,13 @@ namespace DunePresentation.Tests
             return payload.Length - 2 == FieldCount ? PacketError.None : PacketError.DeserializeError;
         }
 
-        // ------------------------------------------------------------------
-        // Directed cases, then the fuzz
-        // ------------------------------------------------------------------
 
         [Theory]
-        [InlineData(new byte[] { }, PacketError.ProtocolViolation)]                    // names nothing
-        [InlineData(new byte[] { 0x01 }, PacketError.ProtocolViolation)]               // half a header
-        [InlineData(new byte[] { 0x00, 0x01 }, PacketError.DeserializeError)]          // header, no fields
-        [InlineData(new byte[] { 0x01, 0x00 }, PacketError.RegistryError)]             // an unregistered id
-        [InlineData(new byte[] { 0xFF, 0xFF }, PacketError.RegistryError)]             // another unregistered id
+        [InlineData(new byte[] { }, PacketError.ProtocolViolation)]
+        [InlineData(new byte[] { 0x01 }, PacketError.ProtocolViolation)]
+        [InlineData(new byte[] { 0x00, 0x01 }, PacketError.DeserializeError)]
+        [InlineData(new byte[] { 0x01, 0x00 }, PacketError.RegistryError)]
+        [InlineData(new byte[] { 0xFF, 0xFF }, PacketError.RegistryError)]
         public void Payload_EndsWithTheCodeTheFormatSays(byte[] payload, PacketError expected)
         {
             var (error, threw, leaked) = Run(payload);
@@ -168,7 +162,6 @@ namespace DunePresentation.Tests
                 }
             }
 
-            // Coverage the fuzz has to have actually produced.
             Assert.True(seen.Contains(PacketError.None),
                 $"seed {seed}: no well-formed payload ever arrived, so the success path went unfuzzled");
             Assert.True(seen.Contains(PacketError.RegistryError),
@@ -181,9 +174,6 @@ namespace DunePresentation.Tests
             Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures.Take(6)));
         }
 
-        // ------------------------------------------------------------------
-        // Running one payload through the parser
-        // ------------------------------------------------------------------
 
         private byte[] LastFields = Array.Empty<byte>();
 
@@ -192,10 +182,6 @@ namespace DunePresentation.Tests
             var pool = new SegmentedBuffer(arrayLength: 256, segmentCount: Slots);
             Assert.True(pool.TryReserveSegment(out Segment leased));
 
-            // The segment is the frame as the transport would hand it over: the leased slot,
-            // sliced to the payload length the peer declared and no further. Built the same way
-            // the reader builds it, so a parser that trusts the slot instead of the slice would
-            // still be tested against the shorter window.
             int length = Math.Min(payload.Length, leased.Memory.Length);
             var segment = new Segment(leased.SegmentIndex, leased.Memory.Slice(0, length), pool.ReleaseMemory);
             payload.AsSpan(0, length).CopyTo(segment.Memory.Span);
@@ -216,32 +202,25 @@ namespace DunePresentation.Tests
                 threw = ex;
             }
 
-            // Every outcome — accepted, refused, or thrown — must have handed the buffer back,
-            // exactly once: a slot released twice looks identical to one released correctly at
-            // this count, but the transport-level soaks are where that variant is pinned.
             bool leaked = pool.FreeCount != Slots;
 
             return (error, threw, leaked);
         }
 
-        // ------------------------------------------------------------------
-        // Payload generation
-        // ------------------------------------------------------------------
 
         private static byte[] NextPayload(Random random, int iteration)
         {
             switch (iteration % 5)
             {
-                case 0: // a well-formed frame
+                case 0:
                     return Frame(random.Next(0, 4) == 0 ? UnknownId : KnownId, FieldCount, random);
-                case 1: // known id, field block one byte short or one byte long
+                case 1:
                     return Frame(KnownId, FieldCount + random.Next(-2, 3), random);
-                case 2: // an id nobody registered, with a valid field block
+                case 2:
                     return Frame((ushort)random.Next(0, 65535), FieldCount, random);
-                case 3: // shorter than the header itself
-                        // (also covers the empty payload, which the transport itself refuses)
+                case 3:
                     return RandomBytes(random, random.Next(0, 2));
-                default: // unstructured noise of a random length
+                default:
                     return RandomBytes(random, random.Next(0, 40));
             }
         }

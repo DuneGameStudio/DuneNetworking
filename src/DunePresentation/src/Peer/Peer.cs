@@ -63,10 +63,6 @@ namespace DunePresentation.Peer
             ushort packetId = packet.PacketId;
             IPacketEncryptor? encryptor = _encryptor;
 
-            // Step 1: reserve a send segment from the transport, then serialize the
-            // packet's fields into it. The field code is contracted never to throw, and
-            // the result enum distinguishes pool exhaustion from a field-write failure,
-            // so the return tuple can carry the matching reason (null segment + error).
             SerializeResult result = packet.Serialize(_connection.Transport);
             if (result != SerializeResult.Ok)
             {
@@ -75,13 +71,6 @@ namespace DunePresentation.Peer
                     : PacketError.SerializationError);
             }
 
-            // Step 2: write the 2-byte presentation header, then encrypt in place (the
-            // encrypted region is a prefix of the same segment, so no second buffer is
-            // needed). A transform that cannot do the work reports it by returning false —
-            // the buffer goes straight back to the pool here, so a failing encryptor costs
-            // one abandoned send and nothing else. A throw instead escapes to the caller
-            // with the segment unreleased: the contract on IPacketEncryptor is what keeps
-            // that from happening, not anything this method can do about it.
             Segment seg = packet.Segment;
             Span<byte> span = seg.Memory.Span;
             PresentationHeader.Write(span, packetId);
@@ -99,34 +88,12 @@ namespace DunePresentation.Peer
         {
             var span = segment.Memory.Span;
 
-            // Step 1: the frame must be long enough to name a packet at all. A frame
-            // shorter than the presentation header is the remote's malformed frame, so it
-            // is answered with a code and never with a throw: this runs inside the
-            // receive subscriber, on the socket-completion thread, and an exception there
-            // takes the process with it — which any peer could do by declaring a 1-byte
-            // payload in an otherwise well-formed frame.
-            //
-            // This is checked before the decryptor is consulted, and the order matters to
-            // any encryptor that carries state. A nonce-counting or chain-ciphered
-            // encryptor advances once per Decrypt call, so decrypting a frame that could
-            // never have been valid would move the stream forward for a frame the sender
-            // never encrypted — and every packet after it would then decrypt to noise. A
-            // frame too short to hold a header cannot have come from the peer's own
-            // encryptor, so refusing it without touching crypto keeps both streams in
-            // step. The cost of the order is that such a frame is no longer visible to the
-            // encryptor at all; it is still reported, as ProtocolViolation.
             if (span.Length < PresentationHeader.Size)
             {
                 segment.Release();
                 return (null, PacketError.ProtocolViolation);
             }
 
-            // Step 2: decrypt in place. A decryptor that cannot do its work returns false,
-            // which is answered the same way as any other unusable frame — release, report a
-            // code — because there is nothing to read: the bytes in the segment are not this
-            // side's plaintext, and reading a packet ID out of them would hand an attacker's
-            // noise to the registry. A throw escapes to the caller with the segment
-            // unreleased (see IPacketEncryptor's contract).
             if (_encryptor != null && !_encryptor.Decrypt(span, span))
             {
                 segment.Release();
@@ -135,27 +102,16 @@ namespace DunePresentation.Peer
 
             PresentationHeader.Read(span, out ushort packetId);
 
-            // Step 3: look up the packet ID in the registry. On a miss no later step will
-            // consume the segment, so release it here before returning.
             if (!_packetRegistry.TryGetEntry(packetId, out Entry entry))
             {
                 segment.Release();
                 return (null, PacketError.RegistryError);
             }
 
-            // Step 4: create the packet via the registry's factory, then deserialize its
-            // fields. The constructor and the field code are contracted never to throw; a
-            // throw escapes to the caller and leaks the segment, because the release inside
-            // Deserialize only runs after the user code returns. PacketSize is set to the
-            // full segment length (header included); the packet's OnDeserialize subtracts
-            // the header size when it slices out the field span.
             IPacket packet = entry.Factory();
             packet.Segment = segment;
             packet.PacketSize = span.Length;
 
-            // Deserialize releases the segment after OnDeserialize returns, whether the
-            // read succeeded or failed — so on both return paths below the segment is
-            // already back in the pool.
             var deserializeResult = packet.Deserialize();
             if (deserializeResult != DeserializeResult.Ok)
             {

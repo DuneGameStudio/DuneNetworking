@@ -13,7 +13,6 @@ using DuneTransport.Transport.Interface;
 
 namespace DunePresentation.Tests
 {
-    // --- MockTransport ---
     public class MockTransport : ITransport
     {
         public bool IsConnected { get; set; } = true;
@@ -40,7 +39,7 @@ namespace DunePresentation.Tests
         {
             ReceiveCalled = true;
             ReceiveCallCount++;
-            return TransportError.None; // accepted: this stand-in always takes the attempt
+            return TransportError.None;
         }
 
         public TransportError ReceiveContinuousAsync()
@@ -85,7 +84,6 @@ namespace DunePresentation.Tests
         }
     }
 
-    // --- MockConnection ---
     public class MockConnection : IConnection
     {
         public bool IsConnected { get; private set; } = true;
@@ -137,7 +135,6 @@ namespace DunePresentation.Tests
         }
     }
 
-    // --- MockClientConnector ---
     public class MockClientConnector : IClientConnector
     {
         public bool IsConnected { get; private set; }
@@ -186,7 +183,6 @@ namespace DunePresentation.Tests
         }
     }
 
-    // --- MockServerConnector ---
     public class MockServerConnector : IServerConnector
     {
         public bool IsListening { get; private set; }
@@ -220,16 +216,10 @@ namespace DunePresentation.Tests
 
         public void SimulateClientConnected()
         {
-            // The real connector clears the flag just before firing the delivery.
             IsAcceptPending = false;
             var conn = new MockConnection(new MockTransport { IsConnected = true });
             LastConnection = conn;
 
-            // And it mirrors the real connector's ownership rule: one read of the slot,
-            // and with no owner the accepted socket is closed instead of handed to
-            // nobody (ServerConnector.CloseOrphanedAccept). A mock that skipped this
-            // would report an owned-but-unclosed connection that the product cannot
-            // produce, which is how a test ends up asserting a fiction.
             var taker = OnClientConnected;
             if (taker == null)
             {
@@ -252,7 +242,6 @@ namespace DunePresentation.Tests
         }
     }
 
-    // --- MockPacketEncryptor ---
     public class MockEncryptor : IPacketEncryptor
     {
         public bool EncryptCalled { get; private set; }

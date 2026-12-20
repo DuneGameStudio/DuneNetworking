@@ -58,9 +58,6 @@ namespace DunePresentation.Tests
         /// <summary>Frames in the quiet round, where nothing is torn down until they have all landed.</summary>
         private const int QuietFrames = 5;
 
-        // ------------------------------------------------------------------
-        // Traffic
-        // ------------------------------------------------------------------
 
         /// <summary>
         /// A payload tagged with the connection that sent it and numbered per send, so a frame
@@ -108,9 +105,6 @@ namespace DunePresentation.Tests
             public byte[] Received { get; private set; } = Array.Empty<byte>();
         }
 
-        // ------------------------------------------------------------------
-        // The cipher: chained, instance-scoped, and a witness
-        // ------------------------------------------------------------------
 
         /// <summary>
         /// A chained cipher: every byte depends on the ciphertext byte before it, so it is only
@@ -136,7 +130,6 @@ namespace DunePresentation.Tests
 
             public bool Encrypt(ReadOnlySpan<byte> source, Span<byte> destination)
             {
-                // Logged before the transform: the source is still plaintext here.
                 Record(source);
 
                 byte chain = 0xA7;
@@ -160,9 +153,6 @@ namespace DunePresentation.Tests
                     chain = cipher;
                 }
 
-                // Reading the tag back out of the recovered plaintext is what proves this end
-                // held the state the sender used: a foreign instance recovers noise here, and
-                // the frame then gets attributed to a tag that was never sent on this socket.
                 Record(destination);
 
                 return true;
@@ -170,8 +160,6 @@ namespace DunePresentation.Tests
 
             private void Record(ReadOnlySpan<byte> frame)
             {
-                // A frame is the 2-byte presentation header followed by the fields, whose first
-                // byte is the connection tag.
                 if (frame.Length < 3) return;
                 byte tag = frame[2];
                 SeenTags.GetOrAdd(Instance, static _ => new ConcurrentDictionary<byte, int>())
@@ -179,9 +167,6 @@ namespace DunePresentation.Tests
             }
         }
 
-        // ------------------------------------------------------------------
-        // The soak
-        // ------------------------------------------------------------------
 
         [Fact]
         public void EncryptedTraffic_SurvivesConnectionChurn_AndNoEncryptorServesTwoPeers()
@@ -196,35 +181,15 @@ namespace DunePresentation.Tests
             const int clients = 6;
             const int churnRounds = 4;
 
-            // ---- churn: connections born and killed by mixed fates -----------------
             for (int round = 0; round < churnRounds; round++)
             {
                 var started = new List<Sender>();
                 for (int index = 0; index < clients; index++)
                 {
                     byte tag = world.NextTag();
-                    // A long pump on purpose. Loopback is fast enough that a handful of frames are
-                    // encrypted, sent and completed before the first close is even issued — the
-                    // first version of this test "churned" 24 connections that had all fallen
-                    // silent minutes before their teardown, which the premise at the end of the
-                    // test caught. A pump that outlasts the setup is what puts the close in front
-                    // of a live send.
-                    // Most connections are given a moment to exist, so that they have a backlog
-                    // of encrypted frames still in flight when the close lands. Every fourth one
-                    // is closed before its connect comes back, which is the other shape of the
-                    // same question: what happens to a per-connection encryptor when the
-                    // connection never gets as far as a peer.
                     started.Add(world.StartConnection(tag, port, frames: 2000, waitUp: index % 4 != 3));
                 }
 
-                // Kill each generation by a different fate: the client closing, the server
-                // closing its half while the client is still live, and the two halves closing at
-                // once. Which server peer answers for a server-side fate does not matter to the
-                // properties under test; that it is still live does, so a fate always takes the
-                // oldest server peer that has not been closed yet.
-                // No wait here on purpose: the pump is still running, and a close that lands in
-                // the middle of it is the race this soak exists to cover. The measured premise at
-                // the end of the test is what proves that happened rather than hoping it did.
                 foreach (var sender in started)
                 {
                     switch (sender.Tag % 3)
@@ -244,7 +209,6 @@ namespace DunePresentation.Tests
                 }
             }
 
-            // ---- settle: one quiet round, where everything sent must arrive --------
             var quiet = new List<Sender>();
             for (int index = 0; index < 3; index++)
             {
@@ -266,15 +230,10 @@ namespace DunePresentation.Tests
             world.BeginClose();
             world.Server.Dispose();
 
-            // ---- assertions --------------------------------------------------------
             Assert.True(world.Delivered.Count > 0,
                 "not one frame crossed the wire: the soak proved nothing about encryption");
             Assert.True(world.Faults.IsEmpty, "churn faults: " + string.Join(" | ", world.Faults.Take(8)));
 
-            // Every frame that arrived must be byte-identical to the frame that left. That is
-            // what a decrypt with the wrong key, the wrong offset, or another connection's chain
-            // breaks — and it is the only assertion that can see a cipher that is merely
-            // self-consistent but pointed at the wrong state.
             var corrupted = world.Delivered
                 .Where(entry => !entry.Value.SequenceEqual(Blob.ExpectedWire(entry.Key.tag, entry.Key.sequence)))
                 .Take(3)
@@ -290,8 +249,6 @@ namespace DunePresentation.Tests
                 "an encryptor instance served more than one connection — a per-connection object has become shared: "
                 + string.Join(" | ", sharedInstances));
 
-            // The churn has to have actually closed something, or this passes on a run where
-            // every connection simply stayed open and nothing was stressed.
             int reported = world.ReceiveReports.Values.Count(count => count > 0);
             Assert.True(reported > 0,
                 "no connection ever reported a failed receive: nothing was torn down, so this is not a churn run");
@@ -310,7 +267,6 @@ namespace DunePresentation.Tests
             Assert.True(doubleReports.Length == 0,
                 $"{doubleReports.Length} transport(s) reported the same close twice");
 
-            // ---- buffers: every slot home, once, on every transport that was attached
             int transportCount;
             lock (world.Transports) transportCount = world.Transports.Count;
             var stragglers = world.WaitFor(
@@ -323,9 +279,6 @@ namespace DunePresentation.Tests
                 + string.Join(" | ", (stragglers ?? Array.Empty<ITransport>()).Select(PoolState)));
         }
 
-        // ------------------------------------------------------------------
-        // What the library hands the encryptor
-        // ------------------------------------------------------------------
 
         [Fact]
         public void Encryptor_SeesTheSpansTheContractPromises()
@@ -358,21 +311,12 @@ namespace DunePresentation.Tests
                 var payload = new Blob { Tag = 9, Sequence = 1 };
                 var (segment, error) = clientPeer!.SerializeAndEncrypt(payload);
                 Assert.Equal(PacketError.None, error);
-                // A send that was accepted transferred the segment to the transport, which
-                // releases it when the socket is done. Releasing it here would put the same slot
-                // in the free list twice.
                 Assert.Equal(TransportError.None, clientPeer.Send(segment!.Value, payload.PacketSize));
 
                 Assert.True(WaitForAny(encrypts), "the encryptor was never called on the way out");
                 Assert.True(WaitForAny(decrypts), "the encryptor was never called on the way in");
                 Assert.True(faults.IsEmpty, string.Join(" | ", faults));
 
-                // Outbound: the source is exactly the frame — header plus fields — and the
-                // destination is the slot, which is LONGER. An encryptor that walked the
-                // destination would encrypt bytes the sender never meant to send; the interface
-                // asks it to walk the source, so the library is entitled to hand over a shorter
-                // one. Pinning both lengths keeps a later refactor from quietly invalidating
-                // every encryptor written against them.
                 Assert.All(encrypts, span =>
                 {
                     Assert.Equal(payload.PacketSize, span.Source);
@@ -380,9 +324,6 @@ namespace DunePresentation.Tests
                         $"Encrypt was handed a destination ({span.Destination}) shorter than its source ({span.Source})");
                 });
 
-                // Inbound: the frame arrives sliced to its own length, so both spans are the same
-                // size and in place is exact. Equal lengths are also what lets an encryptor
-                // decrypt without a scratch buffer — the zero-copy promise, measured.
                 Assert.All(decrypts, span =>
                     Assert.True(span.Source == span.Destination,
                         $"Decrypt was handed spans of different lengths ({span.Source} then {span.Destination})"));
@@ -417,12 +358,6 @@ namespace DunePresentation.Tests
                 _decrypts = decrypts;
             }
 
-            // Both transforms stop at the shorter span. A cipher written the obvious way —
-            // walking the source, as the interface tells it to — would throw on a destination
-            // that came back shorter, and a throw from here escapes the socket-completion
-            // callback and takes the process with it. The clamp is what lets this test report a
-            // broken shape as a failed assertion instead of as a dead host; the shape itself is
-            // what the assertions below are for.
             public bool Encrypt(ReadOnlySpan<byte> source, Span<byte> destination)
             {
                 lock (_encrypts) { _encrypts.Add((source.Length, destination.Length)); }
@@ -444,9 +379,6 @@ namespace DunePresentation.Tests
             }
         }
 
-        // ------------------------------------------------------------------
-        // The harness
-        // ------------------------------------------------------------------
 
         /// <summary>
         /// One server and the connections made against it, holding the bookkeeping the
@@ -484,12 +416,6 @@ namespace DunePresentation.Tests
                     options: new TransportOptions { SegmentSize = SegmentSize, SegmentCount = Slots });
                 Server.OnPeerConnected += peer =>
                 {
-                    // The accept is one-shot: the connector arms exactly one accept per call, so
-                    // a server that wants the next connection has to ask for it. This is the
-                    // first thing the handler does, because everything after it is bookkeeping
-                    // that the next connection should not have to wait for. The connector clears
-                    // its accept claim before the hand-off fires precisely so a re-arm from
-                    // inside the handler is not gated.
                     Server.AcceptConnection();
 
                     var transport = peer.Connection.Transport;
@@ -500,8 +426,6 @@ namespace DunePresentation.Tests
                 };
                 Server.OnAcceptFailed += error =>
                 {
-                    // A failure while the listener is meant to be up is a finding; one that
-                    // lands while the run is tearing the listener down is how a close ends.
                     if (Volatile.Read(ref _closing) == 0) Faults.Add($"accept failed with {error}");
                 };
             }
@@ -537,10 +461,6 @@ namespace DunePresentation.Tests
                     lock (Transports) Transports.Add(transport);
                     ReceiveReports.TryAdd(transport, 0);
 
-                    // A peer can arrive after the run already gave up on its connection: the
-                    // connect won the race against the close. The hand-off is still owned here,
-                    // and the only honest answer is to close it — taking it would leave a live
-                    // connection behind an application that has stopped looking at it.
                     if (sender.IsStopping)
                     {
                         Interlocked.Increment(ref LateHandoffs);
@@ -549,11 +469,6 @@ namespace DunePresentation.Tests
                         return;
                     }
 
-                    // Signalled before the pump starts, not after it ends: the peer existing and
-                    // the peer having sent everything are two different facts, and a test that
-                    // waits for the second one has already missed the window it wanted to close
-                    // into. Loopback completes a send inline, so the whole queue of a connection
-                    // can be gone before the caller of a "wait until connected" helper wakes up.
                     sender.Fail();
 
                     sender.Attach(peer);
@@ -561,8 +476,6 @@ namespace DunePresentation.Tests
                 };
                 client.OnConnectFailed += error =>
                 {
-                    // A connect that dies because its own side went away first is one of the
-                    // fates under test, not a finding.
                     if (sender.IsStopping) { sender.Fail(); return; }
                     Faults.Add($"tag {tag}: connect failed with {error}");
                     sender.Fail();
@@ -632,8 +545,6 @@ namespace DunePresentation.Tests
                         var result = peer.DecryptAndDeserialize(segment);
                         if (result.Error != PacketError.None)
                         {
-                            // A frame that will not decrypt is the finding this file exists for:
-                            // the two ends no longer hold the same state.
                             Faults.Add($"an inbound frame was refused with {result.Error}");
                         }
                         else if (result.Result is { } frame && frame.Packet is Blob blob)
@@ -703,14 +614,10 @@ namespace DunePresentation.Tests
                 transport.OnPacketSent += _ =>
                 {
                     Interlocked.Increment(ref _world.SendsCompleted);
-                    // The transport already released the segment, so the slot is free for the
-                    // next frame. This runs on a completion thread.
                     SendNext();
                 };
                 transport.OnPacketSendFailed += (_, segment, error) =>
                 {
-                    // Ownership came back with the failure, and releasing it here is what keeps a
-                    // closed connection's pool honest instead of quietly leaking a slot.
                     segment.Release();
                     if (error == TransportError.SocketDisconnected || error == TransportError.ObjectDisposed)
                         Interlocked.Increment(ref _world.SendsRefusedByAClose);
@@ -735,10 +642,6 @@ namespace DunePresentation.Tests
                 var (segment, error) = peer.SerializeAndEncrypt(payload);
                 if (error != PacketError.None)
                 {
-                    // A completion racing the close can reach here with the connection already
-                    // gone, and then the refusal is how the connection ended, not a fault. While
-                    // the connection is live a refusal is something else entirely — see the
-                    // comment on the pool audit — so it is still reported.
                     if (Volatile.Read(ref _stopping) != 1 && peer.IsConnected)
                         _world.Faults.Add($"tag {Tag}: serialize refused with {error} while still connected");
                     return;
@@ -747,7 +650,6 @@ namespace DunePresentation.Tests
                 var decline = peer.Send(segment!.Value, payload.PacketSize);
                 if (decline != TransportError.None)
                 {
-                    // Declined: the segment is still ours to release, and so is the decision.
                     segment.Value.Release();
                     if (decline == TransportError.SocketDisconnected || decline == TransportError.ObjectDisposed)
                         Interlocked.Increment(ref _world.SendsRefusedByAClose);
@@ -769,12 +671,7 @@ namespace DunePresentation.Tests
 
             public void CloseClient()
             {
-                // Stop the pump first: a send completion landing after the close would otherwise
-                // start another frame on a connection that is already gone.
                 Volatile.Write(ref _stopping, 1);
-                // Recorded before the close, because this is the premise the run needs: a close
-                // that finds nothing in flight is a clean shutdown, and a churn run made only of
-                // those would test the encryption path with no churn in it at all.
                 if (Peer?.Connection.Transport.SendArmed == true)
                     Interlocked.Increment(ref _world.ClosesOverALiveSend);
                 if (Issued > DeliveredOnServer)

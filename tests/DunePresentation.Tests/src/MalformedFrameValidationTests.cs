@@ -59,22 +59,17 @@ namespace DunePresentation.Tests
                 if (!firstArrived.IsSet) firstArrived.Set();
                 else secondArrived.Set();
 
-                // Keep the receive pipeline running after each frame.
                 t.ReceiveAsync();
             };
 
             transport.ReceiveAsync();
 
-            // Malformed: length header declares 1 — shorter than the header.
             client.Send(new byte[] { 0x01, 0x00, 0xFF });
             Assert.True(firstArrived.Wait(2000), "1-byte frame was not delivered");
             var (firstError, firstThrow) = Dequeue(outcomes);
             Assert.Null(firstThrow);
             Assert.Equal(PacketError.ProtocolViolation, firstError);
 
-            // Well-formed frame with an unknown packet ID: proves the pipeline
-            // survived the malformed frame. A leaked segment would surface here
-            // as PoolExhausted-style failure or a hang.
             client.Send(new byte[] { 0x02, 0x00, 0x3F, 0x3F });
             Assert.True(secondArrived.Wait(2000), "second frame was not delivered");
             var (secondError, secondThrow) = Dequeue(outcomes);

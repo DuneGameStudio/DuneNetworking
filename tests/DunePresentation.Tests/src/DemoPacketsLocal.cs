@@ -4,11 +4,6 @@ using DunePresentation.Encryption.Interface;
 using DunePresentation.Packet.Interfaces;
 using DuneTransport.BufferManager;
 
-// Local test fixtures replacing the former cross-repo ProjectReference to the
-// demo solution's DemoPackets project. Only the types these tests actually use
-// are mirrored here (the rest of DemoPackets belongs to the demo app and was
-// either correlation-based or test-irrelevant). The namespace is kept so the
-// existing `using DemoPackets;` imports in the test files resolve unchanged.
 namespace DemoPackets
 {
     /// <summary>No-op encryptor that passes data through unchanged.</summary>

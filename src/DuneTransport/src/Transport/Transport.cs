@@ -143,17 +143,10 @@ namespace DuneTransport.Transport
         /// <summary>Dispose mark: 0 = live, 1 = disposed. Set once, never cleared; read with <see cref="Volatile.Read"/>.</summary>
         private int _disposed;
 
-        // Both operation slots below share one small state space. The distinction
-        // that matters is which states a socket close may run over and which it may
-        // not, and the newest state is the reason it is named rather than implied:
-        // a re-arm asked for inside this transport's own completion callback holds
-        // its claim across the rest of that callback, which is application code, and
-        // application code is allowed to close this very connection.
-        private const int OpFree = 0;        // nobody owns this direction
-        private const int OpClaimed = 1;     // owner is about to issue: a close holds for it
-        private const int OpInKernel = 2;    // issued: a close runs over it, aborting settles it
-        private const int OpParked = 3;      // claimed by a re-arm waiting inside the callback:
-                                             // a close must NOT hold for it (see CloseSocket)
+        private const int OpFree = 0;
+        private const int OpClaimed = 1;
+        private const int OpInKernel = 2;
+        private const int OpParked = 3;
 
         /// <summary>Send operation slot, one of <see cref="OpFree"/>,
         /// <see cref="OpClaimed"/>, <see cref="OpInKernel"/>, <see cref="OpParked"/>.
@@ -206,8 +199,6 @@ namespace DuneTransport.Transport
         /// <inheritdoc />
         public int MaxPacketSize { get; }
 
-        // All transport events run on socket-completion threads. Subscribers must not
-        // throw: a throw escapes the completion callback and crashes the process.
 
         /// <summary>Raised when a packet send completes; the segment is already released back to the pool.</summary>
         public event Action<ITransport>? OnPacketSent;
@@ -255,8 +246,6 @@ namespace DuneTransport.Transport
             _sendBuffer = resolvedOptions.CreatePool();
             _receiveBuffer = resolvedOptions.CreatePool();
 
-            // The ceiling a caller can actually use: whichever binds first, the slot once the length
-            // prefix has taken its bytes, or the 2 bytes of length the wire offers at all.
             MaxPacketSize = Math.Min(MaxFrameablePayload, _sendBuffer.SegmentSize - HeaderSize);
 
             _sendEventArgs = new SocketAsyncEventArgs();
@@ -353,19 +342,6 @@ namespace DuneTransport.Transport
         /// <inheritdoc cref="ITransport.ReceiveAsync"/>
         public TransportError ReceiveAsync()
         {
-            // Asked from inside this transport's own delivery callback, on the thread
-            // running it. Beginning the read here is safe and worth doing — nothing in it
-            // touches the socket — so every refusal it produces still comes back from this
-            // call like any other: an exhausted pool, a dead connection, an arm already in
-            // flight. What must not happen here is the ISSUE: issuing on this frame
-            // re-enters the delivery already running, and a peer with data queued completes
-            // those reads inline — one stack frame per delivered packet, until the process
-            // aborted. So the begun read is handed to the delivering loop, which issues it
-            // on its own frame.
-            //
-            // None then means what it always meant: this call armed the receive. The slot is
-            // claimed and the header slot reserved by the time it returns; only the socket
-            // call comes a few instructions later, on a frame that is not this one.
             if (Volatile.Read(ref _deliveringThread) == Environment.CurrentManagedThreadId)
             {
                 if (!TryBeginReceive(parked: true, out TransportError nestedDecline))
@@ -388,11 +364,6 @@ namespace DuneTransport.Transport
         /// <inheritdoc cref="ITransport.ReceiveContinuousAsync"/>
         public TransportError ReceiveContinuousAsync()
         {
-            // The mode is up before the arm is made, not after: setting it once the arm had been
-            // accepted would leave a window in which the read this call armed could deliver its
-            // packet — on this thread, inline, before the next line ran — and be answered by a
-            // pump that had not been told to exist yet. A declined arm restores what this call
-            // found, so a caller that was told "no" is looking at exactly the transport it asked.
             int modeBefore = Interlocked.Exchange(ref _continuous, 1);
 
             TransportError decline = ReceiveAsync();
@@ -405,11 +376,6 @@ namespace DuneTransport.Transport
         /// <inheritdoc cref="ITransport.StopContinuousReceive"/>
         public bool StopContinuousReceive()
         {
-            // One exchange and it is done. Nothing here touches the read in flight: withdrawing a
-            // socket operation the kernel already owns would mean waiting for it or aborting the
-            // connection, and "stop queueing me more packets" is neither of those. The pump looks
-            // at this flag once per delivered packet, after the callback has returned, which is
-            // also what lets a handler stop the pump mid-packet and keep the packet it holds.
             return Interlocked.Exchange(ref _continuous, 0) == 1;
         }
 
@@ -447,9 +413,6 @@ namespace DuneTransport.Transport
                 decline = TransportError.SocketDisconnected;
                 return false;
             }
-            // A parked claim is taken straight into its own state: there is no
-            // instant in which a closer could see it as a plain claim and hold for
-            // it, because from here on the holder is the callback, not this method.
             if (Interlocked.CompareExchange(ref _receiveOpState, parked ? OpParked : OpClaimed, OpFree) != 0)
             {
                 decline = TransportError.ReceiveAlreadyPending;
@@ -468,16 +431,6 @@ namespace DuneTransport.Transport
             _expectedBytes = HeaderSize;
             _receivedBytes = 0;
 
-            // Mutual confirmation, re-read side. A dispose or a disconnect that
-            // ran in the gap between the entry checks above and here has marked
-            // this transport dead; the re-read sees the mark and bails: release
-            // the segment, settle the claim, close the socket (the wait inside
-            // holds for a starter on the other side, so no starter is outrun),
-            // dispose the event object (the Dispose sweep may have skipped it,
-            // seeing this claim; no later operation will ever use it — every
-            // future start is rejected by the entry checks), and report.
-            // Issuing instead would throw in the socket call; the re-read makes
-            // that state unreachable.
             if (Volatile.Read(ref _disposed) == 1)
             {
                 _currentReceivingSegment.Release();
@@ -489,22 +442,12 @@ namespace DuneTransport.Transport
             }
             if (!IsConnected)
             {
-                // Settle without closing. The mark may be this transport's own
-                // (a socket error or a FIN settled the connection) while the
-                // socket is still open; its owner closes it later through its
-                // own protocol, and a close here is what would make the
-                // owner's next socket call throw. If the mark is the owner's
-                // (a disconnect in progress), the owner's close is already on
-                // its way. Either way, the close belongs to the owner.
                 _currentReceivingSegment.Release();
                 Interlocked.Exchange(ref _receiveOpState, OpFree);
                 decline = TransportError.SocketDisconnected;
                 return false;
             }
 
-            // The re-reads passed: no mark is set and the socket is live, and the claim
-            // is still held — a close waits for the claimed state, so no close can land
-            // between here and the issue the caller is about to make.
             decline = TransportError.None;
             return true;
         }
@@ -539,14 +482,6 @@ namespace DuneTransport.Transport
             _receiveEventArgs.SetBuffer(
                 _currentReceivingSegment.Memory.Slice(_receivedBytes, _expectedBytes - _receivedBytes));
 
-            // Nothing is caught but the two ways the socket itself can be gone
-            // (below). The socket call throws SocketException for a dead
-            // connection and ObjectDisposedException for a closed socket object,
-            // SetBuffer cannot throw for a valid slice, and ProcessReceive either
-            // returns or fires its reports with the slot and segment already
-            // settled. A throw escaping this loop can therefore only come from a
-            // failure-report subscriber — a bug that must propagate, not be
-            // masked.
             while (true)
             {
                 bool pending;
@@ -556,9 +491,6 @@ namespace DuneTransport.Transport
                 }
                 catch (SocketException ex)
                 {
-                    // The same socket error as the completion branch, observed
-                    // synchronously: the connection is dead, so mark it (the
-                    // completion branch does the same), settle, and report.
                     _currentReceivingSegment.Release();
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
                     _isConnected = false;
@@ -567,15 +499,6 @@ namespace DuneTransport.Transport
                 }
                 catch (ObjectDisposedException)
                 {
-                    // The socket object is gone. Its owner is meant to mark this
-                    // transport dead before closing it — the marks above make the dead
-                    // state unreachable from a normal start — so reaching this branch
-                    // means a close landed inside the one window where a claim is held
-                    // across application code: a re-arm parked in the delivery callback.
-                    // It is caught because an unhandled throw here is on a
-                    // socket-completion thread, where the process dies with it, and it
-                    // reports because a connection that stopped existing is news the
-                    // application has to hear even when it was the one that closed it.
                     _currentReceivingSegment.Release();
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
                     _isConnected = false;
@@ -585,10 +508,6 @@ namespace DuneTransport.Transport
 
                 if (pending)
                 {
-                    // The operation is now in the kernel: truly in flight,
-                    // and a close may safely run over it (it aborts and
-                    // settles through a branch). This transition is what
-                    // releases any close that was waiting on this claim.
                     Interlocked.Exchange(ref _receiveOpState, OpInKernel);
                     return;
                 }
@@ -599,24 +518,8 @@ namespace DuneTransport.Transport
                         return;
 
                     case ReceiveFlow.Rearm:
-                        // Somebody wants the next packet — the subscriber re-armed from inside
-                        // the callback, or continuous mode's pump decided to — and either way the
-                        // slot was already claimed and the header segment reserved before that
-                        // answer came back. The one thing it could not do was issue. So there is
-                        // nothing to decide here: point the buffer at the header and go round
-                        // again. This one frame runs the whole burst, however long the peer's
-                        // queue is.
                         Volatile.Write(ref _preArmed, 0);
 
-                        // Nothing above this line ran application code, but a claim made by a
-                        // re-arm inside the callback was held across the whole rest of that
-                        // callback — which does, and which may have marked this transport dead or
-                        // closed the socket outright. So the marks are re-read before the issue,
-                        // exactly as a fresh start re-reads them, and the claim is put into the
-                        // claimed state here so that a close starting from now holds for the
-                        // issue (see CloseSocket). A claim that comes from the pump is already in
-                        // that state — nothing of ours is on the stack above it — and writing it
-                        // again is simply the same guarantee for both.
                         if (Volatile.Read(ref _disposed) == 1)
                         {
                             _currentReceivingSegment.Release();
@@ -629,9 +532,6 @@ namespace DuneTransport.Transport
 
                         if (!IsConnected)
                         {
-                            // Settle without closing: the mark may be this transport's
-                            // own, in which case the socket is still open and its owner
-                            // closes it later through its own protocol.
                             _currentReceivingSegment.Release();
                             Interlocked.Exchange(ref _receiveOpState, OpFree);
                             OnPacketReceiveFailed?.Invoke(this, TransportError.SocketDisconnected);
@@ -642,8 +542,6 @@ namespace DuneTransport.Transport
                         break;
 
                     default:
-                        // Partial phase, or header read and payload segment reserved:
-                        // same segment, same operation, point the buffer at what is left.
                         break;
                 }
 
@@ -654,18 +552,10 @@ namespace DuneTransport.Transport
 
         private void OnPacketReceivedEventHandler(object? sender, SocketAsyncEventArgs e)
         {
-            // The completed operation is no longer in the kernel. If it
-            // settles, ProcessReceive has cleared the slot by the time it
-            // returns; if it returns true, the slot is still set and this
-            // re-issue must hold a claim for its whole duration.
             var flow = ProcessReceive(e);
 
             if (flow == ReceiveFlow.Rearm)
             {
-                // The delivery has unwound back to this frame, and the re-arm the callback
-                // made is already begun, so this only has to issue it; the loop inside then
-                // owns every delivery after that. Any refusal the re-arm met went back to
-                // the thread that asked, so there is nothing to report here.
                 Volatile.Write(ref _preArmed, 0);
                 IssueReceive();
                 return;
@@ -673,13 +563,6 @@ namespace DuneTransport.Transport
 
             if (flow == ReceiveFlow.Continue)
             {
-                // Re-issue with the same shape as a fresh start: claim,
-                // re-read, issue. The claim is what holds any close off
-                // while the issue is being set up — a close waiting on it
-                // cannot close the socket between this re-read and the
-                // issue. The re-read bails instead of issuing if a close
-                // already marked the transport dead while this completion
-                // was being processed.
                 Interlocked.Exchange(ref _receiveOpState, OpClaimed);
                 if (Volatile.Read(ref _disposed) == 1)
                 {
@@ -692,12 +575,6 @@ namespace DuneTransport.Transport
                 }
                 if (!IsConnected)
                 {
-                    // Settle without closing — same reasoning as the fresh
-                    // start: the mark may be this transport's own (either
-                    // direction's error or FIN branch), in which case the
-                    // socket is still open and its owner closes it later
-                    // through its own protocol. If the mark is the
-                    // owner's, the owner's close is already on its way.
                     _currentReceivingSegment.Release();
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
                     OnPacketReceiveFailed?.Invoke(this, TransportError.SocketDisconnected);
@@ -732,13 +609,6 @@ namespace DuneTransport.Transport
         /// </remarks>
         private ReceiveFlow ProcessReceive(SocketAsyncEventArgs onReceived)
         {
-            // Dispose raced with this callback. Release is idempotent, so a sweep
-            // that already released this segment is a no-op. Close the socket
-            // (the close protocol holds for any claimed starter, then closes)
-            // and dispose the event object: the teardown side marked the
-            // transport dead and its close is settled by the completions, so
-            // this one settles it. The event object is this transport's own;
-            // disposing it is idempotent, so a sweep that ran first is safe.
             if (Volatile.Read(ref _disposed) == 1)
             {
                 Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -748,9 +618,6 @@ namespace DuneTransport.Transport
                 return ReceiveFlow.Stop;
             }
 
-            // Socket-level error → release, bubble, stop. The connection is
-            // dead (a hard error tears it down), so mark it; the socket
-            // itself is left to its owner to close.
             if (onReceived.SocketError != SocketError.Success)
             {
                 Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -760,10 +627,6 @@ namespace DuneTransport.Transport
                 return ReceiveFlow.Stop;
             }
 
-            // Graceful close (FIN) — regardless of current phase. The
-            // connection is dead; the socket is left open for its owner to
-            // close (the owner's close follows the close protocol, so it
-            // cannot outrun a starter).
             if (onReceived.BytesTransferred == 0)
             {
                 Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -775,7 +638,6 @@ namespace DuneTransport.Transport
 
             _receivedBytes += onReceived.BytesTransferred;
 
-            // Partial phase — keep reassembling with the same segment.
             if (_receivedBytes < _expectedBytes)
             {
                 return ReceiveFlow.Continue;
@@ -785,10 +647,8 @@ namespace DuneTransport.Transport
             {
                 ushort payloadLength = BinaryPrimitives.ReadUInt16LittleEndian(_currentReceivingSegment.Memory.Span);
 
-                // Done with the header segment regardless of the next branch.
                 _currentReceivingSegment.Release();
 
-                // Protocol violation: zero-length payload.
                 if (payloadLength == 0)
                 {
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -796,7 +656,6 @@ namespace DuneTransport.Transport
                     return ReceiveFlow.Stop;
                 }
 
-                // Protocol violation: payload larger than a segment.
                 if (payloadLength > _receiveBuffer.SegmentSize)
                 {
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -804,7 +663,6 @@ namespace DuneTransport.Transport
                     return ReceiveFlow.Stop;
                 }
 
-                // Reserve payload segment.
                 if (!_receiveBuffer.TryReserveSegment(out Segment payloadSegment))
                 {
                     Interlocked.Exchange(ref _receiveOpState, OpFree);
@@ -819,39 +677,15 @@ namespace DuneTransport.Transport
                 return ReceiveFlow.Continue;
             }
 
-            // Payload complete. Slice to actual payload length.
             _currentReceivingSegment.Memory = _currentReceivingSegment.Memory.Slice(0, _expectedBytes);
 
-            // Hand off ownership: capture locally and clear the field, then clear
-            // the in-flight flag before the subscriber runs so a handler that
-            // re-arms via ReceiveAsync finds the slot free. A racing Dispose
-            // releases whatever the field holds without clearing it (release is
-            // idempotent), so it either releases this segment — harmless, the
-            // pool is frozen once disposed, nothing can re-lease it — or a
-            // default.
             var segmentToDeliver = _currentReceivingSegment;
             _currentReceivingSegment = default;
             Interlocked.Exchange(ref _receiveOpState, OpFree);
 
-            // One read of the slot (the send-failure report above says why). With no
-            // taker the payload has nowhere to go, and dropping it would leak a
-            // segment out of this transport's receive pool for good, so it goes back.
-            //
-            // Contract: the subscriber must not throw. A throw escapes the
-            // socket-completion callback and crashes the process by design.
             var received = OnPacketReceived;
             if (received != null)
             {
-                // The mark has to be up before the call and down after it, whatever the
-                // subscriber does: it may re-arm here (the normal receive loop), it may
-                // throw (a bug it must not be able to hide), or it may hand the packet
-                // to another thread that re-arms later (which is not a re-arm from here).
-                // The mark is up before the call and down after it, whatever the subscriber
-                // does: it may re-arm from here (the ordinary receive loop, and the case
-                // this exists for), it may hand the packet to another thread that re-arms
-                // later (not a re-entrant call, so not deferred), or it may throw — a bug
-                // this library documents as taking the process down rather than being
-                // swallowed here.
                 Volatile.Write(ref _preArmed, 0);
                 Volatile.Write(ref _deliveringThread, Environment.CurrentManagedThreadId);
                 try
@@ -926,26 +760,15 @@ namespace DuneTransport.Transport
 
             if (decline == TransportError.ReceiveAlreadyPending)
             {
-                // The pump lost the slot to a hand-armed read, which is that reader taking the
-                // connection back. Nothing to report: the thread that armed the read got its own
-                // answer, and this connection has an owner for the next packet.
                 Volatile.Write(ref _continuous, 0);
                 return ReceiveFlow.Stop;
             }
 
             if (decline == TransportError.PoolExhausted)
             {
-                // Backpressure the subscriber caused and can alone cure. Silence here is the one
-                // failure mode of this mode that would be invisible from outside: the pump has
-                // stopped reading, no packet is coming, and an application watching only its own
-                // delivery callback cannot tell a quiet peer from a stalled pump. So it is said
-                // once — no timer, no retry, no second report until someone arms again — and the
-                // mode stays on record so the arm that resumes reading resumes pumping.
                 OnPacketReceiveFailed?.Invoke(this, TransportError.PoolExhausted);
             }
 
-            // Disposed or disconnected: whatever ended the connection has reported it its own way,
-            // and the mode is left exactly as the application set it.
             return ReceiveFlow.Stop;
         }
 
@@ -967,58 +790,28 @@ namespace DuneTransport.Transport
         /// <inheritdoc cref="ITransport.SendAsync(Segment, int)"/>
         public TransportError SendAsync(Segment packet, int packetSize)
         {
-            // Every decline below is observed before the send slot is claimed (or the
-            // claim is given straight back), so the caller still owns the segment and
-            // releases it itself. A decline fires no event: it is a synchronous answer
-            // to a synchronous call, which is the rule every other entry point in this
-            // library follows ("No event fires for a declined start; the out parameter
-            // is its only failure channel"). Reporting declines through
-            // OnPacketSendFailed re-entered the caller's own failure handler inside its
-            // own call, and lost the segment whenever nobody happened to be subscribed.
             if (Volatile.Read(ref _disposed) == 1)
                 return TransportError.ObjectDisposed;
 
             if (!IsConnected)
                 return TransportError.SocketDisconnected;
 
-            // Asked before the send slot is claimed, because nothing needs claiming to know the
-            // answer: this payload cannot go on this connection whatever the socket is doing.
-            //
-            // Casting to uint covers a negative length with the same decline, and the ceiling is the
-            // smaller of the two limits that exist here — the slot and the length prefix — so the
-            // prefix write below is never handed a length it has to shrink. Before this check the
-            // prefix was written with (ushort)packetSize and said nothing when it truncated: a
-            // 66,000-byte packet left as a 464-byte frame.
             if ((uint)packetSize > (uint)MaxPacketSize)
                 return TransportError.PacketTooLarge;
 
             if (Interlocked.CompareExchange(ref _sendOpState, 1, 0) != 0)
                 return TransportError.SendAlreadyPending;
 
-            // A length this transport can frame is by definition within the slot, so a refusal here
-            // is no longer about size: it means the segment handed over is not a slot of this pool.
             if (!packet.TryGetMemory(packetSize + HeaderSize, out Memory<byte> memory))
             {
                 Interlocked.Exchange(ref _sendOpState, OpFree);
                 return TransportError.InvalidSegment;
             }
 
-            // Exact rather than hopeful: the ceiling above has already refused anything the prefix
-            // cannot hold, so this cast cannot lose a bit.
             BinaryPrimitives.WriteUInt16LittleEndian(memory.Span.Slice(0, HeaderSize), (ushort)packetSize);
 
             _currentSendingSegment = packet;
 
-            // Mutual confirmation, re-read side. A dispose or a disconnect that
-            // ran in the gap between the entry checks above and here has marked
-            // this transport dead; the re-read sees the mark and bails: settle
-            // the claim, close the socket (the wait inside holds for a starter
-            // on the other side, so no starter is outrun), dispose the event
-            // object (the Dispose sweep may have skipped it, seeing this claim;
-            // no later operation will ever use it), and hand the segment to the
-            // subscriber to release, matching the other send-failure reports.
-            // Issuing instead would throw in the socket call; the re-read makes
-            // that state unreachable.
             if (Volatile.Read(ref _disposed) == 1)
             {
                 _currentSendingSegment = default;
@@ -1029,36 +822,16 @@ namespace DuneTransport.Transport
             }
             if (!IsConnected)
             {
-                // Settle without closing — same reasoning as the receive
-                // side: the mark may be this transport's own (either
-                // direction's error or FIN branch), in which case the
-                // socket is still open and its owner closes it later
-                // through its own protocol. If the mark is the owner's
-                // (a disconnect in progress), the owner's close is already
-                // on its way. Either way, the close belongs to the owner.
                 _currentSendingSegment = default;
                 Interlocked.Exchange(ref _sendOpState, OpFree);
                 return TransportError.SocketDisconnected;
             }
 
-            // The re-reads passed: no mark is set and the socket is live.
-            // Issued from inside this transport's own send-completion dispatch, on the
-            // thread running it. Everything above still happened — the size was checked,
-            // the prefix was written, the slot was claimed — so every refusal this call
-            // could meet has already come back from it, as it always did. What moves to
-            // the dispatching frame is the socket call, because that call is the one that
-            // would re-enter the completion already running: on loopback (and against any
-            // peer that batches) a send completes inline, so pumping from OnPacketSent
-            // nested a stack frame per send until the process died.
             if (Volatile.Read(ref _sendingThread) == Environment.CurrentManagedThreadId)
             {
                 _preArmedSendMemory = memory;
                 Volatile.Write(ref _preArmedSend, 1);
 
-                // The claim taken above was made from inside the send handler, and the
-                // frame it holds now waits there for that handler to return. Marking it
-                // parked is what keeps a close from holding for it: the holder is
-                // application code, which may be the very code closing this connection.
                 Interlocked.Exchange(ref _sendOpState, OpParked);
                 return TransportError.None;
             }
@@ -1098,12 +871,6 @@ namespace DuneTransport.Transport
             {
                 TransportError failure = TransportError.None;
 
-                // A frame nobody is waiting on was claimed inside this transport's own
-                // send handler and has been held there while the application finished
-                // with it, so a close may have landed in that window: re-read the marks
-                // the way a fresh start does and settle this frame rather than issue it.
-                // Then take the slot off the parked state, so that a close starting from
-                // here holds for the issue below (see CloseSocket).
                 if (!holdsAnswer)
                 {
                     if (Volatile.Read(ref _disposed) == 1)
@@ -1120,7 +887,6 @@ namespace DuneTransport.Transport
                     _sendEventArgs.SetBuffer(outgoing);
                     if (_socket.SendAsync(_sendEventArgs))
                     {
-                        // In the kernel: truly in flight, and a close may run over that.
                         Interlocked.Exchange(ref _sendOpState, OpInKernel);
                         return TransportError.None;
                     }
@@ -1129,17 +895,10 @@ namespace DuneTransport.Transport
                 }
                 catch (SocketException ex)
                 {
-                    // The same socket error as the completion branch, observed
-                    // synchronously: the connection is dead, so mark it and settle. The
-                    // attempt never reached the kernel.
                     failure = ClassifySocketFailure(ex.SocketErrorCode);
                 }
                 catch (ObjectDisposedException)
                 {
-                    // The socket object is gone under a frame whose caller was already
-                    // answered — see the receive loop for why this is caught at all. It
-                    // goes out on the failure channel like any other accepted send's
-                    // death, so the subscriber gets its segment back either way.
                     failure = TransportError.ObjectDisposed;
                 }
 
@@ -1147,18 +906,12 @@ namespace DuneTransport.Transport
                 {
                     if (holdsAnswer)
                     {
-                        // A decline: the caller keeps the segment and the answer comes
-                        // back as this return value, exactly as it always did.
                         _currentSendingSegment = default;
                         Interlocked.Exchange(ref _sendOpState, OpFree);
                         _isConnected = false;
                         return failure;
                     }
 
-                    // A send whose caller was already told "accepted" — its frame came
-                    // from a completion — so this is an async outcome: it goes out on the
-                    // failure channel with the segment, the way any accepted send's
-                    // failure does. Dropping the segment here would leak it out of the pool.
                     var stranded = _currentSendingSegment;
                     _currentSendingSegment = default;
                     Interlocked.Exchange(ref _sendOpState, OpFree);
@@ -1168,18 +921,12 @@ namespace DuneTransport.Transport
                     else stranded.Release();
                 }
 
-                // Whether the marks say this connection is gone is asked once per frame,
-                // at the top of the turn below, and it is asked of every frame that was
-                // parked in the send handler — which includes a frame a subscriber handed
-                // over while reading the failure report just above, on a connection this
-                // loop has now marked dead. Asking it here as well would ask it of a slot
-                // that may hold no segment at all.
                 if (Volatile.Read(ref _preArmedSend) != 1)
                     return TransportError.None;
 
                 Volatile.Write(ref _preArmedSend, 0);
                 outgoing = _preArmedSendMemory;
-                holdsAnswer = false;   // from here on the frames belong to completions, not to a caller
+                holdsAnswer = false;
             }
         }
 
@@ -1224,9 +971,6 @@ namespace DuneTransport.Transport
         {
             ProcessSend(e);
 
-            // A completion that arrived on the pool can be re-armed from the handler too.
-            // That call claimed its slot and left the frame here; this is the frame that
-            // issues it, and there is no caller waiting on it.
             if (Volatile.Read(ref _preArmedSend) == 1)
             {
                 Volatile.Write(ref _preArmedSend, 0);
@@ -1248,13 +992,6 @@ namespace DuneTransport.Transport
         /// </remarks>
         private void ProcessSend(SocketAsyncEventArgs onSent)
         {
-            // Dispose raced with this callback. Release is idempotent, so a sweep
-            // that already released this segment is a no-op. Close the socket
-            // (the close protocol holds for any claimed starter, then closes)
-            // and dispose the event object: the teardown side marked the
-            // transport dead and its close is settled by the completions, so
-            // this one settles it. The event object is this transport's own;
-            // disposing it is idempotent, so a sweep that ran first is safe.
             if (Volatile.Read(ref _disposed) == 1)
             {
                 var seg = _currentSendingSegment;
@@ -1266,22 +1003,12 @@ namespace DuneTransport.Transport
                 return;
             }
 
-            // Socket-level error → the connection is dead (a hard error tears
-            // it down), so mark it; the segment goes to the subscriber (or
-            // back to the pool if nobody listens) and the socket is left to
-            // its owner to close.
             if (onSent.SocketError != SocketError.Success)
             {
                 var seg = _currentSendingSegment;
                 _currentSendingSegment = default;
                 Interlocked.Exchange(ref _sendOpState, OpFree);
                 _isConnected = false;
-                // One read of the subscriber slot: the decision and the call have to
-                // be about the same snapshot. Reading the field twice let a concurrent
-                // unhook (a peer being torn down while this send completes with an
-                // error) null it between the test and the call, and the resulting
-                // NullReferenceException is thrown on the socket-completion thread,
-                // where nothing can catch it: the process dies.
                 var sendFailed = OnPacketSendFailed;
                 if (sendFailed != null)
                 {
@@ -1296,7 +1023,7 @@ namespace DuneTransport.Transport
                     }
                 }
                 else
-                    seg.Release(); // no taker: straight back to the pool
+                    seg.Release();
                 return;
             }
 
@@ -1305,10 +1032,6 @@ namespace DuneTransport.Transport
             Interlocked.Exchange(ref _sendOpState, OpFree);
             sentSeg.Release();
 
-            // The mark is what lets SendAsync tell "a new send from outside" (issue it
-            // now, as always) from "the next send of a pump" (claim it and hand the frame
-            // to the loop that is already here). It is down again the moment the handler
-            // returns, so a sender that does not pump sees nothing different.
             Volatile.Write(ref _sendingThread, Environment.CurrentManagedThreadId);
             try
             {
@@ -1452,21 +1175,9 @@ namespace DuneTransport.Transport
                 return;
             }
 
-            // Sweep whatever the in-flight fields still hold — release without
-            // clearing, the error-branch idiom of this file. A racing
-            // completion re-releasing is a no-op; a field that holds a
-            // default is a no-op.
             _currentReceivingSegment.Release();
             _currentSendingSegment.Release();
 
-            // Unwire and dispose each direction's event object when that
-            // direction has no claim: a running or pending completion needs
-            // its event object and disposes it itself when it settles. With
-            // no claim, no completion will ever come for that direction, so
-            // this side disposes — per direction, so an idle direction is
-            // not stranded because the other one is still in flight.
-            // Disposing an idle event object cannot throw, and double
-            // dispose is a no-op, so this needs no guard.
             if (Volatile.Read(ref _receiveOpState) == OpFree)
             {
                 _receiveEventArgs.Completed -= OnPacketReceivedEventHandler;

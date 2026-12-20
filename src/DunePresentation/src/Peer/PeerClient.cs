@@ -42,8 +42,6 @@ namespace DunePresentation.Peer
         /// <inheritdoc />
         public bool IsConnected => _clientConnector.IsConnected;
 
-        // Subscribers run on socket-completion threads and must not throw:
-        // a throw escapes the completion callback and crashes the process.
         /// <inheritdoc />
         public event Action<IPeer>? OnPeerConnected;
         /// <inheritdoc />
@@ -103,12 +101,9 @@ namespace DunePresentation.Peer
                 return;
             }
 
-            // Only now pay for the per-connection encryption state: a connection nobody took
-            // would never have used it.
             IPacketEncryptor? encryptor = _encryptorFactory?.Invoke();
             IPeer peer = new Peer(connection, _packetRegistry, encryptor);
 
-            // Ownership transfers to the taker on this call, and nowhere else.
             taker(peer);
         }
 

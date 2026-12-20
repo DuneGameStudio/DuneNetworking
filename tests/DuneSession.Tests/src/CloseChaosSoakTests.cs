@@ -83,10 +83,6 @@ namespace DuneSession.Tests
         /// <summary>The byte every soak payload is filled with, so a mixed payload cannot hide.</summary>
         private const byte PayloadTag = 0x5A;
 
-        // ==================================================================
-        // The soak: one listener, four client fates, both endpoints torn down
-        // by whoever gets there first.
-        // ==================================================================
 
         [Fact]
         public async Task CloseChaos_MixedCloseFates_EveryConnectionReportsOnceAndEveryPoolComesHome()
@@ -109,31 +105,19 @@ namespace DuneSession.Tests
             {
                 try
                 {
-                    // Recorded either way, so a hand-off that raced the close is audited
-                    // for its buffers like any other connection.
                     var peer = new Tracked(connection, faults, "server");
                     serverSide.Add(peer);
 
                     if (Volatile.Read(ref closeReturned) == 1)
                     {
-                        // Announced after the listener was gone: the soak owns it now, so
-                        // the soak closes it. What must not happen is that it keeps running
-                        // unowned, or that its buffers never come back.
                         Interlocked.Increment(ref handedOutAfterDispose);
                         peer.DisposeConnection();
                         return;
                     }
 
                     peer.ArmReceive();
-                    // The accept pump: listening arms nothing, and an accept is cleared
-                    // before the hand-off, so re-arming from inside the handler is what
-                    // keeps the queue fed.
                     listener.AcceptConnection();
 
-                    // Chaos on the server's side as well: drop this peer mid-stream at a
-                    // point swept across the arrivals, so some connections die before
-                    // their first delivery, some in the middle of one, and some with a
-                    // receive parked in the kernel.
                     int arrival = Interlocked.Increment(ref arrivals);
                     int delayMs = (arrival % 5) * 3;
                     ThreadPool.QueueUserWorkItem(_ =>
@@ -158,9 +142,6 @@ namespace DuneSession.Tests
             const int rounds = 6;
             try
             {
-                // Own threads, not the thread pool: every fate blocks on its own
-                // completion, and the pool's growth is not something a race soak should
-                // make a variable.
                 var fates = Enumerable.Range(0, rounds * 4).Select(round => new Thread(() =>
                 {
                     bool done;
@@ -191,10 +172,6 @@ namespace DuneSession.Tests
             }
             finally
             {
-                // Stop the world first: no new accepts while the invariants are read.
-                // The flag goes up only after the close has returned, so "announced after
-                // the listener was gone" means exactly that and not merely "announced while
-                // it was being torn down".
                 listenerClosedCleanly = TryRun("ServerConnector.Dispose", listener.Dispose, Budget, out listenerCloseFailure);
                 Volatile.Write(ref closeReturned, 1);
             }
@@ -209,7 +186,6 @@ namespace DuneSession.Tests
                 + "ran, so this soak proved nothing about it "
                 + $"(connections announced after its close had already returned: {handedOutAfterDispose})");
 
-            // ---- settle --------------------------------------------------
             await WaitFor("every connection to report its own close exactly once",
                 () => serverSide.Concat(clientSide).All(t => t.Reports == 1), Budget);
             await WaitFor("no transport to keep a slot claimed after its socket closed",
@@ -218,7 +194,6 @@ namespace DuneSession.Tests
                                                             && t.Transport.IsDisposed),
                 Budget);
 
-            // ---- invariants ---------------------------------------------
             foreach (var peer in serverSide.Concat(clientSide))
             {
                 Assert.True(peer.Reports == 1,
@@ -227,20 +202,10 @@ namespace DuneSession.Tests
                 AssertPoolsHome(peer.Transport, $"{peer.Who} connection");
             }
 
-            // Both close kinds have to have been delivered through the stack, or the soak
-            // has silently degenerated into one fate and the reset path is untested.
             var codes = serverSide.SelectMany(t => t.ReceiveCodes).ToList();
             Assert.True(codes.Contains(TransportError.SocketDisconnected),
                 "no graceful close (FIN) reached a server connection: the graceful fate stopped "
                 + $"happening (server receive reports: {Describe(codes)})");
-            // The abortive fate used to prove itself here by its code: FIN reported a
-            // disconnect and RST reported SocketError, so seeing both meant both had arrived.
-            // That distinction is now gone on purpose — a socket error whose code names a dead
-            // connection is reported as the disconnect it is — so the two fates are one code at
-            // this layer, and the premise moves to where the difference is still observable: the
-            // client side, which knows which sockets it reset, and the transport's own
-            // classification test (SocketFailureClassificationTests), which drives a real reset
-            // and reads the operating-system code behind it.
             Assert.True(Volatile.Read(ref abortiveResets) > 0,
                 "no connection was ever reset by its client: the abortive fate stopped happening "
                 + $"({Volatile.Read(ref abortiveResets)} resets sent after a frame)");
@@ -251,17 +216,10 @@ namespace DuneSession.Tests
             Assert.True(faults.IsEmpty, "the soak faulted: " + string.Join(" | ", faults.Take(6)));
         }
 
-        // ==================================================================
-        // A close running over a send that is provably still in the kernel.
-        // ==================================================================
 
         [Fact]
         public async Task Connection_Dispose_WhileASendIsPending_RunsOverItAndSettlesOnce()
         {
-            // A peer that never reads, behind a send buffer the payload cannot fit: the
-            // send is then certainly still in the kernel when the close starts, which is
-            // exactly the case the protocol claims to run over rather than wait for.
-            // Waiting for it would hang — only the close can settle it.
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -272,9 +230,6 @@ namespace DuneSession.Tests
             client.SendBufferSize = 2048;
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
 
-            // Accepted, never read from, and with both buffers clipped: the kernel then
-            // has only a couple of kilobytes to hide payloads in, so a handful of sends
-            // fills the pipe and the next one has to wait for the peer.
             using var silentPeer = listener.Accept();
             silentPeer.ReceiveBufferSize = 2048;
             silentPeer.SendBufferSize = 2048;
@@ -317,9 +272,6 @@ namespace DuneSession.Tests
             connection.Dispose();
         }
 
-        // ==================================================================
-        // The listener disposed while accepts are landing.
-        // ==================================================================
 
         [Fact]
         public async Task CloseChaos_ListenerDisposedMidAcceptStorm_EveryAcceptedConnectionIsAccountedFor()
@@ -338,10 +290,6 @@ namespace DuneSession.Tests
                 var listener = new ServerConnector(listenBacklog: 32, SmallPools);
                 listener.OnClientConnected += connection =>
                 {
-                    // Taken either way: an accepted socket belongs to somebody the moment
-                    // it is handed out, and the only somebody here is the soak. Recording
-                    // it first is also what keeps the count honest about WHEN the hand-off
-                    // landed, rather than guessing from a flag set before the close began.
                     var peer = new Tracked(connection, faults, "server");
                     handedOut.Add(peer);
 
@@ -352,7 +300,7 @@ namespace DuneSession.Tests
                     }
 
                     peer.ArmReceive();
-                    listener.AcceptConnection(); // keep the accept queue fed
+                    listener.AcceptConnection();
                 };
                 listener.OnAcceptFailed += _ => { };
 
@@ -361,9 +309,6 @@ namespace DuneSession.Tests
                     $"the listener must start: {startError}");
                 listener.AcceptConnection();
 
-                // A connect storm whose sockets are aborted before the accept queue is
-                // drained: the listener then takes successes, aborted accepts and
-                // queue-empty failures at once, and is disposed in the middle of them.
                 int stormStop = 0;
                 var storm = Enumerable.Range(0, 3).Select(worker => new Thread(() =>
                 {
@@ -379,7 +324,7 @@ namespace DuneSession.Tests
                         }
                         catch (SocketException)
                         {
-                            return; // the listener is gone: this storm's job is done
+                            return;
                         }
                         catch (ObjectDisposedException)
                         {
@@ -399,21 +344,11 @@ namespace DuneSession.Tests
                 Assert.True(TryRun("ServerConnector.Dispose (accept in flight)", listener.Dispose, Budget, out string? stuck),
                     stuck ?? "the close over an in-flight accept never returned");
 
-                // Raised only once the close has really returned: an accept that completed
-                // alongside the close is one thing, an announcement that reaches a handler
-                // after its owner has gone is another, and the two must not be counted
-                // together.
                 Volatile.Write(ref closeReturned, 1);
-                await Task.Delay(150); // let anything still on its way land before counting
+                await Task.Delay(150);
 
                 Interlocked.Add(ref totalHandedOut, handedOut.Count);
 
-                // A hand-off that had already passed the listener's last look when the
-                // close raised its mark can still arrive after the close returned — that
-                // is the irreducible remainder of not waiting on application code, and it
-                // is documented as such. What the close IS accountable for is that such a
-                // connection is never lost: it is recorded here and audited below like any
-                // other, so it cannot end up open and unowned.
                 lateHandoffs += Volatile.Read(ref eventsAfterDispose);
 
                 foreach (var peer in handedOut)
@@ -445,18 +380,12 @@ namespace DuneSession.Tests
             Assert.True(faults.IsEmpty, "the accept soak faulted: " + string.Join(" | ", faults.Take(6)));
         }
 
-        // ==================================================================
-        // A connector disposed while its connect attempt is in the kernel.
-        // ==================================================================
 
         [Fact]
         public void CloseChaos_ConnectorDisposedMidConnect_AbandonsTheAttemptWithoutLeavingAnything()
         {
             var faults = new ConcurrentBag<string>();
 
-            // A listener that never accepts: once its queue is full further connects stay
-            // in the handshake, so disposing a connector genuinely runs over an attempt in
-            // the kernel instead of arriving after it.
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -475,9 +404,6 @@ namespace DuneSession.Tests
 
                 connector.OnConnected += connection =>
                 {
-                    // Whatever else is true, this connection is somebody's now, and the
-                    // somebody here is the soak: record it, so that its buffers are
-                    // audited whether it arrived before the close or after it.
                     handedOut.Add(new Tracked(connection, faults, "client"));
 
                     if (Volatile.Read(ref closeReturned) == 1)
@@ -489,15 +415,9 @@ namespace DuneSession.Tests
 
                 if (connector.TryConnect("127.0.0.1", port, out SocketError _)) Interlocked.Increment(ref started);
 
-                // Nothing is waited for: the point is to tear the connector down while its
-                // own attempt is still running.
                 if (!TryRun("ClientConnector.Dispose (connect in flight)", connector.Dispose, ThreadBudget, out string? stuck))
                     faults.Add(stuck!);
 
-                // Raised only once the close has actually returned: an attempt that
-                // completed concurrently with a dispose is one thing, an announcement
-                // after the owner has gone away is another, and the contract promises the
-                // first cannot become the second.
                 Volatile.Write(ref closeReturned, 1);
             })
             { IsBackground = true }).ToArray();
@@ -510,29 +430,17 @@ namespace DuneSession.Tests
 
             listener.Close();
 
-            // Give any abandoned completion still on its way a chance to land, so the
-            // audit below covers every connection that was ever handed out.
             Thread.Sleep(250);
 
             foreach (var peer in handedOut.ToArray())
             {
                 peer.DisposeConnection();
 
-                // At most one report. Zero is legitimate here and nowhere else in this
-                // file: the connector disposes the connection it is holding, so a close
-                // can land in the instant before this test's handler attaches — the report
-                // went out with nobody listening. The synchronous answer to that is the
-                // arm's own decline (the transport reports ObjectDisposed /
-                // SocketDisconnected to whoever tries to use a dead connection), and what
-                // this audit can insist on is that the buffers still come home.
                 Assert.True(peer.Reports <= 1,
                     $"an abandoned attempt's connection reported its close {peer.Reports} times");
                 AssertPoolsHome(peer.Transport, $"{peer.Who} connection");
             }
 
-            // Reported for the record: a hand-off already past its last look when the close
-            // raised its mark may still fire. The contract that matters — one hand-off per
-            // attempt, nothing dropped unowned — is what the loop above audits.
             Assert.True(eventsAfterDispose <= handedOut.Count,
                 "more late events than connections handed out: an attempt announced more than once");
             Assert.True(started > completedWhileAlive,
@@ -542,9 +450,6 @@ namespace DuneSession.Tests
             Assert.True(faults.IsEmpty, "the connect soak faulted: " + string.Join(" | ", faults.Take(6)));
         }
 
-        // ==================================================================
-        // The two owners of one connection, both closing it.
-        // ==================================================================
 
         [Fact]
         public void DisconnectRacingDispose_ExactlyOneCloseReportAndBothCallersReturn()
@@ -586,15 +491,10 @@ namespace DuneSession.Tests
                 disposer.Start();
                 gate.Set();
 
-                // Both calls run a lock-free protocol against the other one, and either
-                // may hold for the other's claim window — a wait that is unbounded by
-                // design, so a hang here is an orphaned claim, which is precisely the
-                // failure this soak exists to catch.
                 Assert.True(disconnecter.Join(TimeSpan.FromSeconds(12)) && disposer.Join(TimeSpan.FromSeconds(12)),
                     $"iteration {iteration}: DisconnectAsync and Dispose never both returned "
                     + "(a close left waiting on a claim nobody owns)");
 
-                // Let an aborted completion get its turn at the report too.
                 Thread.Sleep(2);
 
                 Assert.True(reports == 1,
@@ -613,10 +513,6 @@ namespace DuneSession.Tests
             Assert.True(faults.IsEmpty, "the race soak faulted: " + string.Join(" | ", faults.Take(6)));
         }
 
-        // ==================================================================
-        // Every connection at once: the close protocol holds on a spin, and
-        // a spin is only acceptable while it resolves fast under pressure.
-        // ==================================================================
 
         [Fact]
         public async Task CloseChaos_MassTeardown_ClosesEveryConnectionWithoutStuckClaims()
@@ -638,8 +534,6 @@ namespace DuneSession.Tests
 
                 if (Volatile.Read(ref closing) == 1)
                 {
-                    // Announced after the teardown batch had already taken its list: this
-                    // peer is the soak's to close, or it stays open and unowned.
                     peer.DisposeConnection();
                     return;
                 }
@@ -654,9 +548,6 @@ namespace DuneSession.Tests
                 $"the listener must start: {startError}");
             listener.AcceptConnection();
 
-            // Own threads throughout, including the bring-up: Parallel.* takes pool threads
-            // and blocks them on a completion, and a suite that leaves the pool short hands
-            // the next test a wait that has nothing to do with what it is testing.
             var bringUp = Enumerable.Range(0, 16).Select(worker => new Thread(() =>
             {
                 for (int index = worker; index < Peers; index += 16)
@@ -706,15 +597,8 @@ namespace DuneSession.Tests
                 $"only {up} of {Peers} connections came up: the swarm never formed, so the teardown "
                 + "below would be a batch of one");
 
-            // Everyone is connected, most with a receive parked in the kernel and some with a
-            // send still on the wire. Now close all of them at once: a close holds for another
-            // thread's claim window by spinning, and the question a soak asks at this size is
-            // not whether it is correct (the smaller tests cover that) but whether the hold
-            // resolves under pressure instead of degenerating.
             long slowestTicks = 0;
             var batch = Stopwatch.StartNew();
-            // The flag goes up BEFORE the list is taken, so a hand-off is either in this list
-            // or disposed by the handler that received it. There is no third answer.
             Volatile.Write(ref closing, 1);
 
             Action[] closes = serverSide.Concat(clientSide).Select<Tracked, Action>(peer => () =>
@@ -745,9 +629,6 @@ namespace DuneSession.Tests
             foreach (var connector in connectors) connector.Dispose();
             listener.Dispose();
 
-            // The whole batch, and its slowest single close. Both bounds are deliberately far
-            // above what this takes when the holds resolve: they are here to catch a close that
-            // spins itself flat against another owner, not to race a loaded machine.
             Assert.True(batch.Elapsed < TimeSpan.FromSeconds(60),
                 $"closing {up * 2} connections took {batch.Elapsed.TotalSeconds:0.0}s "
                 + $"(slowest close {slowestMs:0}ms)");
@@ -771,9 +652,6 @@ namespace DuneSession.Tests
             Assert.True(faults.IsEmpty, "the mass teardown faulted: " + string.Join(" | ", faults.Take(6)));
         }
 
-        // ==================================================================
-        // Fates
-        // ==================================================================
 
         /// <summary>
         /// A client that connects, reads a little, then closes the way an application
@@ -783,7 +661,7 @@ namespace DuneSession.Tests
             => ConnectThen(port, faults, clientSide, peer =>
             {
                 peer.Connection.DisconnectAsync();
-                Thread.Sleep(1); // the FIN is on the wire while our own teardown runs
+                Thread.Sleep(1);
                 peer.DisposeConnection();
             });
 
@@ -809,8 +687,6 @@ namespace DuneSession.Tests
             }
             catch (SocketException)
             {
-                // Nothing accepted the connection. Only this fate's own socket is lost,
-                // and the soak's premises notice if that keeps happening.
             }
             catch (ObjectDisposedException)
             {
@@ -908,9 +784,6 @@ namespace DuneSession.Tests
             return true;
         }
 
-        // ==================================================================
-        // Harness
-        // ==================================================================
 
         /// <summary>
         /// One connection under chaos, with the counters the invariants are read from.
@@ -941,9 +814,6 @@ namespace DuneSession.Tests
                     {
                         Interlocked.Increment(ref _deliveries);
 
-                        // Every payload this soak sends is one repeated byte, so a frame
-                        // carrying anything else was written by two owners of the same pooled
-                        // buffer — the failure a full free-list count cannot show.
                         var payload = segment.Memory.Span;
                         for (int i = 0; i < payload.Length; i++)
                         {
@@ -954,8 +824,8 @@ namespace DuneSession.Tests
                             break;
                         }
 
-                        segment.Release(); // the delivery is ours: it goes straight back
-                        ArmReceive();      // the pump, re-arming from inside the completion
+                        segment.Release();
+                        ArmReceive();
                     }
                     catch (Exception ex)
                     {
@@ -968,7 +838,7 @@ namespace DuneSession.Tests
                 _onSendFailed = (_, segment, _) =>
                 {
                     Interlocked.Increment(ref _sendFailures);
-                    segment.Release(); // a failed send stays ours; nothing re-sends it
+                    segment.Release();
                 };
 
                 connection.Disconnected += _onDisconnected;
@@ -1003,8 +873,6 @@ namespace DuneSession.Tests
 
                 switch (decline)
                 {
-                    // The arm went in, or it was refused by a connection that is already
-                    // dying — all three are a pump behaving normally while a close lands.
                     case TransportError.None:
                     case TransportError.ObjectDisposed:
                     case TransportError.SocketDisconnected:
@@ -1045,9 +913,6 @@ namespace DuneSession.Tests
             Fill(segment);
             if (peer.Transport.SendAsync(segment, Payload) != TransportError.None)
             {
-                // A decline leaves the segment with the caller: releasing here is the
-                // contract, and forgetting it is exactly what the pool audit would
-                // otherwise blame on the library.
                 segment.Release();
             }
         }

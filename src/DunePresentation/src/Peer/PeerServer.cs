@@ -45,8 +45,6 @@ namespace DunePresentation.Peer
         /// <inheritdoc />
         public bool IsListening => _serverConnector.IsListening;
 
-        // Subscribers run on socket-completion threads and must not throw:
-        // a throw escapes the completion callback and crashes the process.
         /// <inheritdoc />
         public event Action<IPeer>? OnPeerConnected;
         /// <inheritdoc />
@@ -106,10 +104,6 @@ namespace DunePresentation.Peer
         /// </remarks>
         private void HandleClientConnected(IConnection connection)
         {
-            // One read of the slot for both the decision and the delivery: Dispose
-            // unhooks this handler, and a second read could find a handler that the
-            // unhook removed (which is how the delivery used to throw on the completion
-            // thread).
             var taker = OnPeerConnected;
 
             if (taker == null || Volatile.Read(ref _disposed) != 0)
@@ -118,12 +112,9 @@ namespace DunePresentation.Peer
                 return;
             }
 
-            // Only now pay for per-connection state: an untaken connection gets no
-            // encryptor it could never use.
             IPacketEncryptor? encryptor = _encryptorFactory?.Invoke();
             IPeer peer = new Peer(connection, _packetRegistry, encryptor);
 
-            // Ownership transfers to the taker on this call, and nowhere else.
             taker(peer);
         }
 

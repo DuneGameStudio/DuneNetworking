@@ -43,7 +43,6 @@ namespace DuneTransport.Tests
         }
 
         [Theory]
-        // The codes that say the stream is over.
         [InlineData(SocketError.ConnectionReset, TransportError.SocketDisconnected)]
         [InlineData(SocketError.ConnectionAborted, TransportError.SocketDisconnected)]
         [InlineData(SocketError.ConnectionRefused, TransportError.SocketDisconnected)]
@@ -55,8 +54,6 @@ namespace DuneTransport.Tests
         [InlineData(SocketError.NetworkReset, TransportError.SocketDisconnected)]
         [InlineData(SocketError.NetworkUnreachable, TransportError.SocketDisconnected)]
         [InlineData(SocketError.TimedOut, TransportError.SocketDisconnected)]
-        // The codes that describe a local problem, where "disconnected" would be a claim the
-        // operating system never made.
         [InlineData(SocketError.NoBufferSpaceAvailable, TransportError.SocketError)]
         [InlineData(SocketError.TooManyOpenSockets, TransportError.SocketError)]
         [InlineData(SocketError.InvalidArgument, TransportError.SocketError)]
@@ -85,26 +82,17 @@ namespace DuneTransport.Tests
 
             Assert.Equal(TransportError.None, transport.ReceiveAsync());
 
-            // A graceful close would report a 0-byte read; a reset is the other way a peer can
-            // leave, and it is the one that used to arrive unclassified. Linger-zero makes the
-            // stack send RST instead of FIN.
             pair.Client.LingerState = new LingerOption(true, 0);
             pair.Client.Close();
 
             Assert.True(arrived.Wait(TimeSpan.FromSeconds(5)),
                 "a reset peer did not settle the armed receive: nothing was reported, so this proves nothing");
 
-            // The answer is allowed to be the FIN path's disconnect or the reset path's
-            // disconnect — both say the connection is gone, and which one Linux delivers for a
-            // reset is the kernel's business. What is not allowed is the catch-all, because the
-            // catch-all is the code that does not say the connection died.
             Assert.All(reports, error =>
                 Assert.True(error == TransportError.SocketDisconnected,
                     $"a peer's reset was reported as {error}: an application reading that code "
                     + "cannot tell the normal death of a connection from a local socket problem"));
 
-            // And a send into the same dead connection: on this platform the stack answers
-            // "socket was shut down", which is a way of saying the connection is gone.
             Assert.True(transport.TryReserveSendPacket(out var segment), "no send slot to send with");
             var decline = transport.SendAsync(segment, 8);
             if (decline == TransportError.None)

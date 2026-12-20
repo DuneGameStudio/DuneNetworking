@@ -34,19 +34,14 @@ namespace DuneTransport.Tests
     {
         private readonly SocketPairFixture _pair = new();
 
-        // ------------------------------------------------------------------
-        // The ceiling
-        // ------------------------------------------------------------------
 
         [Fact]
         public void MaxPacketSize_IsTheSmallerOfTheSlotAndThePrefix()
         {
             using var small = new TransportLib(_pair.Client,
                 new TransportOptions { SegmentSize = 64, SegmentCount = 4 });
-            // 64-byte slot, 2 of them for the length prefix.
             Assert.Equal(62, small.MaxPacketSize);
 
-            // The largest slot the framing can still describe: here the prefix binds, not the slot.
             using var huge = new TransportLib(_pair.ServerConn,
                 new TransportOptions { SegmentSize = TransportLib.MaxFrameablePayload + 2, SegmentCount = 2 });
             Assert.Equal(TransportLib.MaxFrameablePayload, huge.MaxPacketSize);
@@ -71,20 +66,16 @@ namespace DuneTransport.Tests
             Assert.Equal(TransportError.None, receiver.ReceiveAsync());
 
             Assert.True(sender.TryReserveSendPacket(out Segment segment));
-            // Exactly the ceiling, not one below it: the bound is a limit, not a safety margin.
             Assert.Equal(TransportError.None, sender.SendAsync(segment, sender.MaxPacketSize));
             Assert.True(arrived.Wait(TimeSpan.FromSeconds(5)), "the boundary frame never arrived");
             Assert.Equal(sender.MaxPacketSize, delivered);
         }
 
-        // ------------------------------------------------------------------
-        // The refusal, and what it must leave untouched
-        // ------------------------------------------------------------------
 
         [Theory]
-        [InlineData(63)]    // one byte over a 62-byte ceiling
-        [InlineData(6200)]  // a payload the slot could never hold
-        [InlineData(-1)]    // a length that is not a length
+        [InlineData(63)]
+        [InlineData(6200)]
+        [InlineData(-1)]
         public void OversizedPayload_IsDeclinedAndNothingIsClaimed(int packetSize)
         {
             using var sender = new TransportLib(_pair.Client,
@@ -95,13 +86,9 @@ namespace DuneTransport.Tests
 
             Assert.Equal(TransportError.PacketTooLarge, sender.SendAsync(segment, packetSize));
 
-            // A decline is a synchronous answer to a synchronous call: the segment never left, so
-            // nobody else may release it, and no operation may be sitting in the slot.
             Assert.False(sender.SendArmed);
             Assert.Equal(before, FreeSlotIndexes(sender, "_sendBuffer"));
 
-            // And the caller keeps working: the next legal send is not queued behind the one that
-            // was never going to happen.
             Assert.Equal(TransportError.None, sender.SendAsync(segment, sender.MaxPacketSize));
             segment.Release();
         }
@@ -112,28 +99,18 @@ namespace DuneTransport.Tests
             using var sender = new TransportLib(_pair.Client,
                 new TransportOptions { SegmentSize = 1024, SegmentCount = 4 });
 
-            // A slot from somewhere smaller: the length is fine for this connection, the buffer is
-            // not one of this pool's.
             var foreign = new Segment(1, new byte[64], _ => { });
             Assert.Equal(TransportError.InvalidSegment, sender.SendAsync(foreign, 1000));
 
-            // Same segment, a length this connection could never frame either: the size answer is
-            // the useful one, and it comes first. An application told "bad segment" would go looking
-            // for a bug in its buffer handling; what it did was ask for a packet that is too big.
             Assert.Equal(TransportError.PacketTooLarge, sender.SendAsync(foreign, 100_000));
         }
 
         [Fact]
         public void TheConfigurationThatTruncated_IsNoLongerConstructible()
         {
-            // The historical corruption needed a slot big enough to hold a payload the 2-byte prefix
-            // cannot name: 66,000 bytes through a 70,000-byte slot left the peer holding 464. That is
-            // the half the option check closes — such a pool cannot be built at all now.
             Assert.Throws<ArgumentOutOfRangeException>(() =>
                 new TransportLib(_pair.Client, new TransportOptions { SegmentSize = 70_000, SegmentCount = 4 }));
 
-            // At the largest slot that is legal, the prefix is the binding limit, so a longer payload
-            // is refused rather than encoded short — and a refusal keeps the bytes off the wire.
             using var sender = new TransportLib(_pair.Client,
                 new TransportOptions { SegmentSize = TransportLib.MaxFrameablePayload + 2, SegmentCount = 2 });
             using var receiver = new TransportLib(_pair.ServerConn,
@@ -170,10 +147,6 @@ namespace DuneTransport.Tests
         [InlineData(65_537)]
         public void NoLegalSlot_CanFrameALengthTheWireCannotSay(int segmentSize)
         {
-            // The invariant the corruption broke, stated once for every configuration a caller is
-            // allowed to build: whatever the slot, the largest accepted payload has to fit the slot
-            // alongside its prefix AND fit the prefix's own range. If both hold, no accepted send can
-            // lose a bit on its way to the wire, and there is nothing left for a guard to catch.
             using var transport = new TransportLib(_pair.Client,
                 new TransportOptions { SegmentSize = segmentSize, SegmentCount = 2 });
 
@@ -182,27 +155,22 @@ namespace DuneTransport.Tests
                 $"a {segmentSize}-byte slot publishes a ceiling of {transport.MaxPacketSize}, which does not fit it");
         }
 
-        // ------------------------------------------------------------------
-        // Options that cannot describe a connection
-        // ------------------------------------------------------------------
 
         [Theory]
         [InlineData(0, 4)]
         [InlineData(-5, 4)]
         [InlineData(1, 4)]
-        [InlineData(2, 4)]     // room for the prefix and nothing else
-        [InlineData(65_538, 4)] // big enough to hold a payload the prefix cannot describe
+        [InlineData(2, 4)]
+        [InlineData(65_538, 4)]
         [InlineData(256, 0)]
         [InlineData(-1, 0)]
-        [InlineData(256, 20_000_000)]  // sizes that pass alone and overflow when multiplied
+        [InlineData(256, 20_000_000)]
         public void ImpossibleSizing_IsRefusedWhereItIsConfigured(int segmentSize, int segmentCount)
         {
             var error = Assert.Throws<ArgumentOutOfRangeException>(() =>
                 new TransportLib(_pair.Client,
                     new TransportOptions { SegmentSize = segmentSize, SegmentCount = segmentCount }));
             Assert.Equal("options", error.ParamName);
-            // The message has to say which of the four rules was broken; a bare "out of range" on a
-            // configuration typo at startup is a bad trade for whoever reads the log.
             Assert.False(string.IsNullOrWhiteSpace(error.Message));
         }
 
@@ -216,22 +184,14 @@ namespace DuneTransport.Tests
             Assert.True(transport.MaxPacketSize >= 1);
         }
 
-        // ------------------------------------------------------------------
-        // Nagle
-        // ------------------------------------------------------------------
 
         [Fact]
         public void ATransportTurnsNagleOffOnTheSocketItCarries()
         {
             using var transport = new TransportLib(_pair.Client);
 
-            // A plain socket on this platform reports 0 here — Nagle holding small writes until the
-            // previous one is acknowledged. A library that hands every packet straight to the socket
-            // and promises low latency cannot leave that decision to the operating system.
             Assert.Equal(1, NagleState(_pair.Client));
 
-            // The other direction is applied too, not left to whatever the caller had set: the
-            // option belongs to the transport.
             using var delayed = new TransportLib(_pair.ServerConn,
                 new TransportOptions { NoDelay = false });
             Assert.Equal(0, NagleState(_pair.ServerConn));
@@ -247,9 +207,6 @@ namespace DuneTransport.Tests
         private static int NagleState(Socket socket)
             => (int)socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.NoDelay)!;
 
-        // ------------------------------------------------------------------
-        // Plumbing
-        // ------------------------------------------------------------------
 
         private static int[] FreeSlotIndexes(TransportLib transport, string poolName)
         {

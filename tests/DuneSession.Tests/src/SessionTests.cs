@@ -16,7 +16,6 @@ namespace DuneSession.Tests
 {
     public class SessionTests
     {
-        // --- Connection Tests ---
         [Fact]
         public void Connection_Construction_NullSocket_Throws()
         {
@@ -48,11 +47,8 @@ namespace DuneSession.Tests
             var conn = new Connection(pair.Client);
 
             conn.DisconnectAsync();
-            conn.DisconnectAsync(); // should not throw
+            conn.DisconnectAsync();
 
-            // The FIN settles asynchronously on some platforms (e.g. Windows),
-            // so wait for the disconnected state instead of assuming the
-            // transition is synchronous.
             await WaitFor(() => !conn.IsConnected, TimeSpan.FromSeconds(5));
             conn.Dispose();
         }
@@ -64,7 +60,7 @@ namespace DuneSession.Tests
             var conn = new Connection(pair.Client);
             conn.Dispose();
 
-            conn.DisconnectAsync(); // should not throw
+            conn.DisconnectAsync();
         }
 
         [Fact]
@@ -76,7 +72,6 @@ namespace DuneSession.Tests
             conn.Dispose();
         }
 
-        // --- ClientConnector Tests ---
         [Fact]
         public void ClientConnector_Dispose_Idempotent()
         {
@@ -88,9 +83,6 @@ namespace DuneSession.Tests
         [Fact]
         public void ClientConnector_TryConnect_InvalidAddress_ReturnsFalseNoEvent()
         {
-            // Synchronous rejection: reported through the return value with
-            // InvalidArgument; the event is NOT fired — the event channel is
-            // reserved for asynchronous network outcomes.
             var connector = new ClientConnector();
             SocketError? eventError = null;
             connector.OnConnectFailed += e => eventError = e;
@@ -121,9 +113,6 @@ namespace DuneSession.Tests
         public void ClientConnector_TryConnect_WhileConnecting_ReturnsFalse()
         {
             var connector = new ClientConnector();
-            // Second call while first is still connecting should return false
-            // with the catch-all SocketError (the netstandard enum has no
-            // "in progress" member — state rejections share the catch-all):
             connector.TryConnect("127.0.0.1", 59878, out _);
             bool second = connector.TryConnect("127.0.0.1", 59878, out SocketError err);
             Assert.False(second);
@@ -138,7 +127,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task ClientConnector_TryConnect_ValidServer_ConnectsSuccessfully()
         {
-            // Start a real listener
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -149,14 +137,11 @@ namespace DuneSession.Tests
             var tcs = new TaskCompletionSource<IConnection>();
             connector.OnConnected += conn => tcs.TrySetResult(conn);
 
-            // Attempt connection
             bool started = connector.TryConnect("127.0.0.1", port, out _);
             Assert.True(started);
 
-            // Accept the connection on server side
             var serverSocket = await Task.Run(() => listener.Accept());
 
-            // Wait for OnConnected
             var connection = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.NotNull(connection);
@@ -164,14 +149,12 @@ namespace DuneSession.Tests
             Assert.NotNull(connection.Transport);
             Assert.True(connector.IsConnected);
 
-            // Cleanup
             connection.Dispose();
             serverSocket.Close();
             listener.Close();
             connector.Dispose();
         }
 
-        // --- ServerConnector Tests ---
 
         [Fact]
         public void ServerConnector_Construction_ZeroBacklog_Throws()
@@ -201,7 +184,7 @@ namespace DuneSession.Tests
         public void ServerConnector_AcceptConnection_WhenNotListening_NoOp()
         {
             var connector = new ServerConnector();
-            connector.AcceptConnection(); // should not throw when not listening
+            connector.AcceptConnection();
             connector.Dispose();
         }
 
@@ -220,16 +203,14 @@ namespace DuneSession.Tests
         {
             var connector = new ServerConnector();
             connector.TryStartListening("127.0.0.1", 0, out _);
-            connector.TryStartListening("127.0.0.1", 0, out _); // should not throw
+            connector.TryStartListening("127.0.0.1", 0, out _);
             connector.Dispose();
         }
 
-        // --- ServerConnector Integration Tests ---
 
         [Fact]
         public async Task ServerConnector_AcceptConnection_RealClient_FiresOnConnected()
         {
-            // Start a probe listener to get a free port
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -244,7 +225,6 @@ namespace DuneSession.Tests
             connector.OnClientConnected += conn => tcs.TrySetResult(conn);
             connector.AcceptConnection();
 
-            // Connect a real client
             var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
 
@@ -273,13 +253,11 @@ namespace DuneSession.Tests
             var accepted = new System.Collections.Generic.List<IConnection>();
             connector.OnClientConnected += conn => accepted.Add(conn);
 
-            // First client
             var client1 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client1.Connect(new IPEndPoint(IPAddress.Loopback, port));
             connector.AcceptConnection();
             await Task.Delay(100);
 
-            // Second client
             var client2 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client2.Connect(new IPEndPoint(IPAddress.Loopback, port));
             connector.AcceptConnection();
@@ -315,12 +293,10 @@ namespace DuneSession.Tests
 
             var connection = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Set up server receive BEFORE sending data
             var recvTcs = new TaskCompletionSource<Segment>();
             connection.Transport.OnPacketReceived += (t, seg) => recvTcs.TrySetResult(seg);
             connection.Transport.ReceiveAsync();
 
-            // Client sends data to server (with 2-byte length header)
             byte[] header = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(), 3);
             byte[] payload = new byte[] { 0xAA, 0xBB, 0xCC };
@@ -349,7 +325,6 @@ namespace DuneSession.Tests
             Assert.False(connector.IsListening);
         }
 
-        // --- ClientConnector Integration Tests ---
 
         [Fact]
         public async Task ClientConnector_Dispose_WithActiveConnection_CleansUp()
@@ -370,13 +345,10 @@ namespace DuneSession.Tests
 
             Assert.NotNull(connection);
 
-            // Dispose connector while connection is active
             connector.Dispose();
 
             Assert.False(connector.IsConnected);
 
-            // Liveness pin: the disposed connector must have closed the connection's
-            // socket — the peer side must observe termination, not a live socket.
             var readDone = new TaskCompletionSource<bool>();
             _ = Task.Run(() => { try { serverSocket.Receive(new byte[16]); } catch { } readDone.TrySetResult(true); });
             await readDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -385,7 +357,6 @@ namespace DuneSession.Tests
             listener.Close();
         }
 
-        // --- Additional Connection Tests ---
 
         [Fact]
         public void Connection_Dispose_DisposesTransport()
@@ -408,14 +379,10 @@ namespace DuneSession.Tests
 
             conn.DisconnectAsync();
 
-            // After disconnect, IsConnected must become false; the FIN settles
-            // asynchronously on some platforms (e.g. Windows), so wait with a
-            // bound rather than assuming a synchronous transition.
             await WaitFor(() => !conn.IsConnected, TimeSpan.FromSeconds(5));
             conn.Dispose();
         }
 
-        // --- Concurrency Tests ---
 
         [Fact]
         public async Task Connection_DisconnectAsync_RacingWithDispose()
@@ -423,8 +390,6 @@ namespace DuneSession.Tests
             using var pair = MakeSocketPair();
             var conn = new Connection(pair.Client);
 
-            // Unmasked (F3): neither call may throw — an escape faults the task
-            // and Wait rethrows it into the test.
             var t1 = System.Threading.Tasks.Task.Run(() =>
             {
                 for (int i = 0; i < 5; i++)
@@ -435,11 +400,6 @@ namespace DuneSession.Tests
                 for (int i = 0; i < 5; i++)
                     conn.Dispose();
             });
-            // Bounded, and the bound is asserted. `Wait(3000)` returns false on a timeout and says
-            // nothing about it, and a test that walks on after a teardown that never finished still
-            // reads IsDisposed from whichever half got there — a green result that proved only that
-            // Dispose exists. WaitAsync throws on both outcomes it should not swallow: a fault from
-            // either thread, and a race that did not settle.
             await System.Threading.Tasks.Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(30));
 
             Assert.True(conn.Transport.IsDisposed);
@@ -466,10 +426,6 @@ namespace DuneSession.Tests
                 int failures = 0;
                 connector.OnAcceptFailed += _ => Interlocked.Increment(ref failures);
 
-                // Both bodies record what they threw instead of letting it fault the task:
-                // when the pair does not finish, the exception is the whole story (a start
-                // that escapes with the accept slot claimed leaves the close spinning on it),
-                // and a faulted task whose exception nobody printed hides exactly that.
                 string? escape1 = null, escape2 = null;
                 var t1 = System.Threading.Tasks.Task.Run(() =>
                 {
@@ -491,11 +447,6 @@ namespace DuneSession.Tests
                     catch (Exception ex) { escape2 = ex.ToString(); }
                 });
 
-                // An escape (the removed ObjectDisposedException from the issue)
-                // faults a task and rethrows here. If this wait is what expires, the
-                // iteration number and the connector's own state say which call is stuck
-                // — a close holding for a claim nobody owns is the failure being hunted,
-                // and a bare "the operation has timed out" does not let anyone see it.
                 try
                 {
                     await System.Threading.Tasks.Task.WhenAll(t1, t2)
@@ -511,8 +462,6 @@ namespace DuneSession.Tests
                         + $"  StopListening/Dispose threw: {escape2 ?? "nothing"}", ex);
                 }
 
-                // Let any aborted in-flight accept settle, then assert the
-                // contract: nothing armed, nothing fired on the way down.
                 try
                 {
                     await WaitFor(() => !connector.IsAcceptPending, TimeSpan.FromSeconds(5));
@@ -529,7 +478,6 @@ namespace DuneSession.Tests
             }
         }
 
-        // --- Phase 1: Real Socket Integration Tests (Anti-Cheating) ---
 
         /// <summary>
         /// Verifies that DisconnectAsync is idempotent and safe to call after
@@ -541,22 +489,17 @@ namespace DuneSession.Tests
             using var pair = MakeSocketPair();
             var conn = new Connection(pair.Client);
 
-            // Simulate remote FIN by closing server side
             pair.Server.Shutdown(SocketShutdown.Both);
             pair.Server.Close();
 
-            // Trigger receive to detect FIN
             var finDetected = false;
             conn.Transport.OnPacketReceiveFailed += (t, e) => { if (e == TransportError.SocketDisconnected) finDetected = true; };
             conn.Transport.ReceiveAsync();
             await WaitFor(() => finDetected, TimeSpan.FromSeconds(5));
 
-            // ACT - Disconnect after already disconnected should not throw
             conn.DisconnectAsync();
 
-            // ASSERT
             Assert.False(conn.IsConnected);
-            // Transport still not disposed - only Dispose() does that
             Assert.False(conn.Transport.IsDisposed);
         }
 
@@ -573,13 +516,11 @@ namespace DuneSession.Tests
             SocketError? eventError = null;
             connector.OnConnectFailed += e => eventError = e;
 
-            // ACT - invalid IP format: TryParse fails, the range check is never reached
             bool result = connector.TryConnect("not-a-valid-ip-address", 1234, out SocketError err);
 
-            // ASSERT
             Assert.False(result);
             Assert.Equal(SocketError.InvalidArgument, err);
-            Assert.Null(eventError); // sync rejection: return channel only, no event
+            Assert.Null(eventError);
 
             connector.Dispose();
         }
@@ -597,16 +538,12 @@ namespace DuneSession.Tests
             SocketError? eventError = null;
             connector.OnConnectFailed += e => eventError = e;
 
-            // ACT - out-of-range port: the address parses, the explicit port
-            // range check is what fails
             bool result = connector.TryConnect("127.0.0.1", 99999, out SocketError err);
 
-            // ASSERT - reported, not thrown, no event
             Assert.False(result);
             Assert.Equal(SocketError.InvalidArgument, err);
             Assert.Null(eventError);
 
-            // ASSERT - liveness: dispose must not hang on a stuck claim
             await Task.Run(() => connector.Dispose()).WaitAsync(TimeSpan.FromSeconds(5));
         }
 
@@ -644,12 +581,10 @@ namespace DuneSession.Tests
 
             bool result = connector.TryConnect("2001:db8::1", 8080, out SocketError err);
 
-            // ASSERT - reported, not thrown, no event
             Assert.False(result);
             Assert.Equal(SocketError.InvalidArgument, err);
             Assert.Null(eventError);
 
-            // A value-level rejection touched nothing — a plain dispose must be clean.
             connector.Dispose();
         }
 
@@ -666,10 +601,8 @@ namespace DuneSession.Tests
             var tcs = new TaskCompletionSource<SocketError>();
             connector.OnConnectFailed += e => tcs.TrySetResult(e);
 
-            // ACT - Connect to closed port (no listener)
             connector.TryConnect("127.0.0.1", 59999, out _);
 
-            // ASSERT - Wait for async failure
             var error = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.NotEqual(SocketError.Success, error);
             Assert.True(
@@ -710,11 +643,10 @@ namespace DuneSession.Tests
 
             connector.StopListening();
 
-            // ACT: the claim is taken, then the re-read sees the stop.
             connector.AcceptConnection();
 
-            Assert.Equal(0, failures); // no report — a stop is not an error
-            Assert.False(connector.IsAcceptPending); // nothing left armed
+            Assert.Equal(0, failures);
+            Assert.False(connector.IsAcceptPending);
 
             connector.Dispose();
         }
@@ -728,12 +660,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task ServerConnector_ProcessAccept_ErrorCompletion_FiresAcceptFailed()
         {
-            // Covers the else branch at ServerConnector.cs:149-152.
-            // On loopback, AcceptAsync completes synchronously and succeeds, so the
-            // failure branch is unreachable by normal traffic. We drive the *real*
-            // private ProcessAccept with the real private acceptEventArgs whose state
-            // we set to a failed accept (SocketError != Success, AcceptSocket == null).
-            // The real body then fires the real OnAcceptFailed event.
             var connector = new ServerConnector();
             connector.TryStartListening("127.0.0.1", 0, out _);
 
@@ -743,31 +669,23 @@ namespace DuneSession.Tests
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
 
-            // The real SocketAsyncEventArgs the connector uses for accepts.
             var acceptEA = (SocketAsyncEventArgs)typeof(ServerConnector)
                 .GetField("_acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
 
-            // The real private ProcessAccept(SocketAsyncEventArgs e) method.
             var processAccept = typeof(ServerConnector)
                 .GetMethod("ProcessAccept", NonPubInstance)!;
 
-            // Simulate a completed accept that CARRIED A FAILURE (the genuine else-branch
-            // condition at ServerConnector.cs:144). Real field values on the real SAEA.
             acceptEA.SocketError = SocketError.ConnectionReset;
             acceptEA.AcceptSocket = null;
 
-            // Invoke the real method; its real branching logic runs against the state above.
             processAccept.Invoke(connector, new object[] { acceptEA });
 
-            // Observable assertion: the real event carries the real injected error.
-            // If the else branch had not run, the event would never fire and this times out.
             var error = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(SocketError.ConnectionReset, error);
 
             connector.Dispose();
         }
 
-        // --- ServerConnector: state machine + accepted-socket leak (N11/N12/N13/N14) ---
 
         /// <summary>
         /// Live-path pin for the accepted-socket handling across a stop (N11). The
@@ -785,7 +703,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task ServerConnector_AcceptDuringStop_ClosesAcceptedSocket()
         {
-            // Probe for a free port
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -800,12 +717,6 @@ namespace DuneSession.Tests
             connector.OnClientConnected += conn => tcs.TrySetResult(conn);
             connector.AcceptConnection();
 
-            // The connector subscribed to the accept event in its constructor, so
-            // it processes the outcome before this handler runs — this handler
-            // observes the settled state. SocketError (which the connector never
-            // touches) distinguishes the worlds: Success means an accepted socket
-            // existed; OperationAborted means the stop aborted the accept before
-            // it produced one.
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var acceptEventArgs = (SocketAsyncEventArgs)typeof(ServerConnector)
@@ -813,20 +724,15 @@ namespace DuneSession.Tests
             var acceptOutcome = new TaskCompletionSource<SocketError>();
             acceptEventArgs.Completed += (_, e) => acceptOutcome.TrySetResult(e.SocketError);
 
-            // Client connects while the listener is alive, then the listener stops.
             var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
 
             connector.StopListening();
 
-            // Closing the listener always settles the accept (completed or
-            // aborted), so the outcome always arrives.
             SocketError acceptError = await acceptOutcome.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // A delivery (the rare race where the callback won the stop) hands
-            // ownership to the test: dispose it, which ends the read below.
             if (tcs.Task.IsCompleted)
-                (await tcs.Task).Dispose();   // already completed, so this is not a wait
+                (await tcs.Task).Dispose();
 
             var buf = new byte[16];
             var readDone = new TaskCompletionSource<bool>();
@@ -835,18 +741,10 @@ namespace DuneSession.Tests
             var settled = await Task.WhenAny(readDone.Task, Task.Delay(5000));
             if (settled == readDone.Task)
             {
-                // The socket the connector held was closed: the client observed
-                // termination. (N11 pin for the accept-completed world.)
                 Assert.False(connector.IsAcceptPending);
             }
             else
             {
-                // The read never terminated: only correct when the stop aborted
-                // the accept before it produced a socket — then the connector
-                // held nothing, and the client's connection sits in the closed
-                // listener's backlog, owned by the operating system. (A Success
-                // outcome with a still-open connection would be a leaked
-                // accepted socket: the bug this test exists to catch.)
                 Assert.Equal(SocketError.OperationAborted, acceptError);
                 Assert.False(tcs.Task.IsCompleted);
                 Assert.False(connector.IsAcceptPending);
@@ -867,7 +765,6 @@ namespace DuneSession.Tests
         [Fact]
         public void ServerConnector_ProcessAccept_StoppedListener_DisposesAcceptedSocket()
         {
-            // Probe for a free port
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -886,24 +783,19 @@ namespace DuneSession.Tests
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
 
-            // The real SocketAsyncEventArgs the connector uses for accepts, and the
-            // real private ProcessAccept (same idiom as the error-completion test above).
             var acceptEA = (SocketAsyncEventArgs)typeof(ServerConnector)
                 .GetField("_acceptEventArgs", NonPubInstance)!.GetValue(connector)!;
             var processAccept = typeof(ServerConnector).GetMethod("ProcessAccept", NonPubInstance)!;
 
-            // A completed, successful accept carrying a live socket — then stop the
-            // listener so ProcessAccept takes the dead-listener path.
             acceptEA.SocketError = SocketError.Success;
             acceptEA.AcceptSocket = pair.Server;
             connector.StopListening();
 
             processAccept.Invoke(connector, new object[] { acceptEA });
 
-            Assert.Null(acceptEA.AcceptSocket); // detached from the SAEA
-            // ...and the socket is disposed (any operation now throws ODE).
+            Assert.Null(acceptEA.AcceptSocket);
             Assert.Throws<ObjectDisposedException>(() => pair.Server.Send(new byte[1]));
-            Assert.False(delivered.Task.IsCompleted); // nothing handed out
+            Assert.False(delivered.Task.IsCompleted);
 
             connector.Dispose();
         }
@@ -917,7 +809,6 @@ namespace DuneSession.Tests
         [Fact]
         public void ServerConnector_DoubleStart_StopListening_ReleasesPort()
         {
-            // Probe for a free port
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -927,14 +818,12 @@ namespace DuneSession.Tests
 
             var connector = new ServerConnector();
             connector.TryStartListening("127.0.0.1", port, out _);
-            connector.TryStartListening("127.0.0.1", port, out _); // re-entrant: no-op
+            connector.TryStartListening("127.0.0.1", port, out _);
 
             Assert.True(connector.IsListening);
             connector.StopListening();
             Assert.False(connector.IsListening);
 
-            // The port must actually be free: a plain bind (no ReuseAddress) on a
-            // still-listening port throws.
             var check = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             check.Bind(new IPEndPoint(IPAddress.Loopback, port));
             check.Close();
@@ -954,14 +843,11 @@ namespace DuneSession.Tests
         public void ServerConnector_TryStartListening_Failure_ClosesSocketAndResetsState()
         {
             var connector = new ServerConnector();
-            // 192.0.2.1 (TEST-NET-1) is not assigned to any local interface:
-            // the Bind itself fails, exercising the socket-work catch path.
             bool started = connector.TryStartListening("192.0.2.1", 8080, out SocketError err);
             Assert.False(started);
             Assert.NotEqual(SocketError.Success, err);
             Assert.False(connector.IsListening);
 
-            // The connector's socket is closed by the catch — not left open.
             const System.Reflection.BindingFlags NonPubInstance =
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var socketField = typeof(ServerConnector).GetField("_socket", NonPubInstance);
@@ -969,7 +855,7 @@ namespace DuneSession.Tests
             Assert.Throws<ObjectDisposedException>(
                 () => internalSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1));
 
-            connector.Dispose(); // clean, idempotent
+            connector.Dispose();
         }
 
         /// <summary>
@@ -988,19 +874,16 @@ namespace DuneSession.Tests
 
             bool started = connector.TryStartListening("2001:db8::1", 8080, out SocketError err);
 
-            // ASSERT - reported, not thrown, no event
             Assert.False(started);
             Assert.Equal(SocketError.InvalidArgument, err);
             Assert.Null(eventError);
             Assert.False(connector.IsListening);
 
-            // The value-level bail must not have closed the socket: a retry with a
-            // valid endpoint must still succeed, which is impossible on a dead socket.
             bool retry = connector.TryStartListening("127.0.0.1", 8080, out SocketError retryErr);
             Assert.True(retry);
             Assert.Equal(SocketError.Success, retryErr);
 
-            connector.Dispose(); // clean, idempotent
+            connector.Dispose();
         }
 
         /// <summary>
@@ -1015,14 +898,10 @@ namespace DuneSession.Tests
         {
             var connector = new ServerConnector();
 
-            // First start: forced bind failure (non-local address) — the catch
-            // closes the socket and records the death.
             bool first = connector.TryStartListening("192.0.2.1", 8080, out SocketError firstErr);
             Assert.False(first);
             Assert.NotEqual(SocketError.Success, firstErr);
 
-            // Retry on a valid endpoint: a clean state rejection, never an
-            // exception on the closed socket.
             bool retry = connector.TryStartListening("127.0.0.1", 8080, out SocketError retryErr);
             Assert.False(retry);
             Assert.Equal(SocketError.SocketError, retryErr);
@@ -1039,7 +918,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task ServerConnector_ProcessAccept_NoSubscriber_ClosesAcceptedSocket()
         {
-            // Probe for a free port
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -1049,14 +927,11 @@ namespace DuneSession.Tests
 
             var connector = new ServerConnector();
             connector.TryStartListening("127.0.0.1", port, out _);
-            // No OnClientConnected subscriber attached.
 
             var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
             connector.AcceptConnection();
 
-            // The connector created a Connection with no owner and must have disposed
-            // it ⇒ the client observes termination.
             var buf = new byte[16];
             var readDone = new TaskCompletionSource<bool>();
             _ = Task.Run(() => { try { client.Receive(buf); } catch { } readDone.TrySetResult(true); });
@@ -1066,7 +941,6 @@ namespace DuneSession.Tests
             connector.Dispose();
         }
 
-        // --- ServerConnector: IsAcceptPending + dispose protocol (F2) ---
 
         /// <summary>
         /// F2 protocol pin: IsAcceptPending is false idle, true from arming until the
@@ -1085,7 +959,7 @@ namespace DuneSession.Tests
             Assert.False(connector.IsAcceptPending);
 
             connector.AcceptConnection();
-            Assert.True(connector.IsAcceptPending); // armed, in flight
+            Assert.True(connector.IsAcceptPending);
 
             var tcs = new TaskCompletionSource<IConnection>();
             connector.OnClientConnected += conn => tcs.TrySetResult(conn);
@@ -1125,7 +999,7 @@ namespace DuneSession.Tests
             connector.OnClientConnected += _ => { delivered++; tcs.TrySetResult(true); };
 
             connector.AcceptConnection();
-            connector.AcceptConnection(); // no-op: the first accept is still armed
+            connector.AcceptConnection();
 
             var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
@@ -1154,7 +1028,7 @@ namespace DuneSession.Tests
             connector.AcceptConnection();
             Assert.True(connector.IsAcceptPending);
 
-            connector.StopListening(); // closes the listener, aborts the in-flight accept
+            connector.StopListening();
 
             await WaitFor(() => !connector.IsAcceptPending, TimeSpan.FromSeconds(5));
             connector.Dispose();
@@ -1186,9 +1060,8 @@ namespace DuneSession.Tests
             await WaitFor(() => !connector.IsAcceptPending, TimeSpan.FromSeconds(5));
 
             connector.StopListening();
-            connector.Dispose(); // the disposed SAEA still references the handed-off socket
+            connector.Dispose();
 
-            // The app still owns the connection: it must still round-trip data.
             var recvTcs = new TaskCompletionSource<Segment>();
             connection.Transport.OnPacketReceived += (t, seg) => recvTcs.TrySetResult(seg);
             connection.Transport.ReceiveAsync();
@@ -1229,7 +1102,7 @@ namespace DuneSession.Tests
             connector.OnClientConnected += conn =>
             {
                 tcs.TrySetResult(conn);
-                connector.Dispose(); // re-entrant dispose from inside the delivery
+                connector.Dispose();
             };
             connector.AcceptConnection();
 
@@ -1237,8 +1110,6 @@ namespace DuneSession.Tests
             client.Connect(new IPEndPoint(IPAddress.Loopback, port));
             var connection = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // If the re-entrant Dispose had thrown, the handoff catch would have
-            // disposed the connection — the round-trip proves it was left alive.
             var recvTcs = new TaskCompletionSource<Segment>();
             connection.Transport.OnPacketReceived += (t, seg) => recvTcs.TrySetResult(seg);
             connection.Transport.ReceiveAsync();
@@ -1278,10 +1149,10 @@ namespace DuneSession.Tests
 
                 var t1 = System.Threading.Tasks.Task.Run(() => connector.AcceptConnection());
                 var t2 = System.Threading.Tasks.Task.Run(() => connector.AcceptConnection());
-                await System.Threading.Tasks.Task.WhenAll(t1, t2); // an escape fails the test
+                await System.Threading.Tasks.Task.WhenAll(t1, t2);
                 await Task.Delay(1);
 
-                Assert.True(connector.IsAcceptPending); // exactly one accept armed
+                Assert.True(connector.IsAcceptPending);
                 connector.Dispose();
             }
         }
@@ -1307,9 +1178,9 @@ namespace DuneSession.Tests
                 var connector = new ServerConnector();
                 var t1 = System.Threading.Tasks.Task.Run(() => connector.TryStartListening("127.0.0.1", port, out _));
                 var t2 = System.Threading.Tasks.Task.Run(() => connector.TryStartListening("127.0.0.1", port, out _));
-                await System.Threading.Tasks.Task.WhenAll(t1, t2); // an escape fails the test
+                await System.Threading.Tasks.Task.WhenAll(t1, t2);
 
-                Assert.True(connector.IsListening); // exactly one bind won
+                Assert.True(connector.IsListening);
                 connector.Dispose();
             }
         }
@@ -1336,8 +1207,6 @@ namespace DuneSession.Tests
 
             for (int i = 0; i < 50; i++)
             {
-                // Two free loopback ports, the bind-probe-and-close idiom the
-                // rest of the suite uses to find ports.
                 var probeA = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 probeA.Bind(new IPEndPoint(IPAddress.Loopback, 0));
                 int portA = ((IPEndPoint)probeA.LocalEndPoint!).Port;
@@ -1352,21 +1221,14 @@ namespace DuneSession.Tests
 
                 var t1 = System.Threading.Tasks.Task.Run(() => connector.TryStartListening("127.0.0.1", portA, out _));
                 if (i % 3 != 0)
-                    Thread.SpinWait(rng.Next(1, 50)); // vary the interleaving point
+                    Thread.SpinWait(rng.Next(1, 50));
                 var t2 = System.Threading.Tasks.Task.Run(() => connector.TryStartListening("127.0.0.1", portB, out _));
 
-                // An escape from either start faults a task and rethrows here.
                 await System.Threading.Tasks.Task.WhenAll(t1, t2)
                     .WaitAsync(TimeSpan.FromSeconds(10));
 
-                Assert.True(connector.IsListening); // the winner bound
+                Assert.True(connector.IsListening);
 
-                // The socket is live and bound to exactly one of the two requested
-                // ports: the loser bailed under the claim instead of re-binding the
-                // winner's socket to its own endpoint. Reading the local endpoint is
-                // the liveness probe — a closed socket throws ObjectDisposedException
-                // here and fails the test (its Handle stays stale after Close, so it
-                // is not a usable closed check).
                 var socket = (Socket)socketField.GetValue(connector)!;
                 var endPoint = (IPEndPoint)socket.LocalEndPoint!;
                 Assert.True(
@@ -1411,24 +1273,16 @@ namespace DuneSession.Tests
                 probe2.Close();
 
                 var connector = new ServerConnector();
-                connector.TryStartListening("127.0.0.1", port, out _); // establish listening
+                connector.TryStartListening("127.0.0.1", port, out _);
 
                 var t1 = System.Threading.Tasks.Task.Run(() => connector.TryStartListening("127.0.0.1", port2, out _));
                 if (i % 3 != 0)
-                    Thread.SpinWait(rng.Next(1, 50)); // vary the interleaving point
+                    Thread.SpinWait(rng.Next(1, 50));
                 var t2 = System.Threading.Tasks.Task.Run(() => connector.Dispose());
 
-                // An escape from the start (a close that outran its bind) faults the
-                // task and rethrows here.
                 await System.Threading.Tasks.Task.WhenAll(t1, t2)
                     .WaitAsync(TimeSpan.FromSeconds(10));
 
-                // Never a zombie: the flag is false (the dispose's clear or the
-                // start's undo) and the socket is closed, no matter which side
-                // won. The closed probe is an operation that throws
-                // ObjectDisposedException on a closed socket — the same idiom the
-                // failed-start test above uses (a closed socket's Handle stays
-                // stale, so the handle value is not a usable closed check).
                 Assert.False(connector.IsListening);
                 var socket = (Socket)socketField.GetValue(connector)!;
                 Assert.Throws<ObjectDisposedException>(
@@ -1469,7 +1323,7 @@ namespace DuneSession.Tests
                 probe2.Close();
 
                 var connector = new ServerConnector();
-                connector.TryStartListening("127.0.0.1", port, out _); // establish listening
+                connector.TryStartListening("127.0.0.1", port, out _);
 
                 Exception? startEx = null;
                 var t1 = System.Threading.Tasks.Task.Run(() =>
@@ -1478,20 +1332,14 @@ namespace DuneSession.Tests
                     catch (Exception ex) { startEx = ex; }
                 });
                 if (i % 3 != 0)
-                    Thread.SpinWait(rng.Next(1, 50)); // vary the interleaving point
+                    Thread.SpinWait(rng.Next(1, 50));
                 var t2 = System.Threading.Tasks.Task.Run(() => connector.StopListening());
 
                 await System.Threading.Tasks.Task.WhenAll(t1, t2)
                     .WaitAsync(TimeSpan.FromSeconds(10));
 
-                // The Try form reports, never throws: the racing start settles as a
-                // plain false, so no exception of any shape may escape the task.
                 Assert.Null(startEx);
 
-                // Never a zombie, no matter which side won: the flag is false
-                // and the socket is closed (the closed probe throws
-                // ObjectDisposedException — a closed socket's Handle stays
-                // stale, so the handle value is not a usable closed check).
                 Assert.False(connector.IsListening);
                 var socket = (Socket)socketField.GetValue(connector)!;
                 Assert.Throws<ObjectDisposedException>(
@@ -1501,7 +1349,6 @@ namespace DuneSession.Tests
             }
         }
 
-        // --- ClientConnector: late completion + unified failure (N1/N2/N3/N4) ---
 
         /// <summary>
         /// Pin for the orphan window (N1): a connect still in flight when Dispose runs
@@ -1517,15 +1364,11 @@ namespace DuneSession.Tests
             connector.OnConnected += _ => connectedTcs.TrySetResult(true);
             connector.OnConnectFailed += _ => failedTcs.TrySetResult(true);
 
-            // 10.255.255.1 (TEST-NET-3) is non-routable: the connect stays in flight
-            // (SYN retransmits) until we abort it — exactly the window to dispose into.
             bool started = connector.TryConnect("10.255.255.1", 9, out _);
             Assert.True(started);
 
-            connector.Dispose(); // disposes the in-flight socket, which aborts the op
+            connector.Dispose();
 
-            // The aborted operation completes shortly with an error; the late
-            // completion must be dropped at the guard, not raised as an event.
             await Task.Delay(500);
             Assert.False(connectedTcs.Task.IsCompleted);
             Assert.False(failedTcs.Task.IsCompleted);
@@ -1541,8 +1384,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task ClientConnector_TryConnect_FailureShapes_SingleChannel()
         {
-            // Path 1: invalid address — synchronous rejection: reported in the
-            // return value, no event (the event is for async outcomes only).
             {
                 var connector = new ClientConnector();
                 SocketError? eventError = null;
@@ -1554,12 +1395,11 @@ namespace DuneSession.Tests
                 connector.Dispose();
             }
 
-            // Path 2: refused connection on loopback — async error completion path.
             {
                 var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
                 int port = ((IPEndPoint)probe.LocalEndPoint!).Port;
-                probe.Close(); // free port, no listener ⇒ refused
+                probe.Close();
 
                 var connector = new ClientConnector();
                 int count = 0;
@@ -1569,15 +1409,11 @@ namespace DuneSession.Tests
                 var err = await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.NotEqual(SocketError.Success, err);
 
-                // Exactly one fire: give a spurious second fire a chance to land.
                 await Task.Delay(200);
                 Assert.Equal(1, count);
                 connector.Dispose();
             }
 
-            // Path 3: throwing subscriber on the synchronous rejection path — the
-            // rejection fires no event, so the subscriber is never invoked and
-            // nothing escapes TryConnect.
             {
                 var connector = new ClientConnector();
                 connector.OnConnectFailed += _ => throw new InvalidOperationException("subscriber boom");
@@ -1611,12 +1447,10 @@ namespace DuneSession.Tests
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var socketField = typeof(ClientConnector).GetField("_socket", NonPubInstance)!;
 
-            // Refused loopback port: fails fast, so the raced windows (guard→socket,
-            // socket→operation start) are exercised at high frequency.
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             int port = ((IPEndPoint)probe.LocalEndPoint!).Port;
-            probe.Close(); // free port, no listener ⇒ refused
+            probe.Close();
 
             var rng = new Random(42);
 
@@ -1632,24 +1466,21 @@ namespace DuneSession.Tests
                 if (i % 3 != 0)
                     Thread.SpinWait(rng.Next(1, 50));
                 connector.Dispose();
-                // An escape (e.g. the old NullReferenceException) rethrows here and fails the test.
                 _ = await connectTask;
 
-                await Task.Delay(1); // let any late completion land
-                Assert.False(connectedFired); // a refused port can never hand a connection out
+                await Task.Delay(1);
+                Assert.False(connectedFired);
                 Assert.True(failCount <= 1);
                 Assert.False(connector.IsConnected);
 
                 var orphan = socketField.GetValue(connector) as Socket;
                 if (orphan != null)
                 {
-                    // A socket left in the field after Dispose must be dead, not live.
                     Assert.Throws<ObjectDisposedException>(() => orphan.Receive(new byte[1]));
                 }
             }
         }
 
-        // --- ClientConnector: a successful reconnect disposes the connection it replaces ---
 
         /// <summary>
         /// Deterministic pin for the replaced-connection leak: a connection whose
@@ -1668,11 +1499,10 @@ namespace DuneSession.Tests
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
             var socketField = typeof(Connection).GetField("_socket", NonPubInstance)!;
 
-            // Probe for a free port, then start a real listener on it.
             var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             int port = ((IPEndPoint)probe.LocalEndPoint!).Port;
-            probe.Close(); // free port for the real listener
+            probe.Close();
 
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
@@ -1693,25 +1523,14 @@ namespace DuneSession.Tests
             int disconnectedCount = 0;
             conn1.Disconnected += () => Interlocked.Increment(ref disconnectedCount);
 
-            // Arm a receive: the transport needs a receive in flight to observe
-            // the peer's FIN and mark itself dead — that is what turns
-            // IsConnected from true to false with nothing closing the socket.
             conn1.Transport.ReceiveAsync();
 
-            // The peer closes: the FIN is observed, the transport is marked
-            // dead, the connection reads disconnected — but its socket stays
-            // open (closing is the application's job, and the application here
-            // never disposes its reference).
             serverSocket.Shutdown(SocketShutdown.Both);
             serverSocket.Close();
             await WaitFor(() => !conn1.IsConnected, TimeSpan.FromSeconds(10));
 
-            // The connector still holds the dead-but-undisposed connection, and
-            // its IsConnected reads false, so a reconnect passes the
-            // "already connected" check.
             Assert.False(connector.IsConnected);
 
-            // A fresh listener on the same port for the replacement.
             listener.Close();
             var listener2 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener2.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
@@ -1721,28 +1540,19 @@ namespace DuneSession.Tests
             var tcs2 = new TaskCompletionSource<IConnection>();
             connector.OnConnected += conn => tcs2.TrySetResult(conn);
 
-            // The reconnect: the success path must dispose what the field held.
             bool started2 = connector.TryConnect("127.0.0.1", port, out _);
             Assert.True(started2);
 
             var serverSocket2 = await Task.Run(() => listener2.Accept());
             var conn2 = await tcs2.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-            // The replacement is a distinct connection, handed out normally.
             Assert.NotSame(conn1, conn2);
             Assert.True(connector.IsConnected);
 
-            // The replaced connection's socket was closed by the replacement:
-            // a closed socket's handle stays stale, and an operation on it
-            // throws ObjectDisposedException — the established closed probe.
             var oldSocket = (Socket)socketField.GetValue(conn1)!;
             Assert.Throws<ObjectDisposedException>(
                 () => oldSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1));
 
-            // The whole replaced connection was settled: the transport (its
-            // segment pools and event objects) is disposed, and the
-            // exactly-once Disconnected report fired — from the replacement,
-            // and from nowhere else.
             Assert.True(conn1.Transport.IsDisposed);
             Assert.Equal(1, disconnectedCount);
 
@@ -1773,11 +1583,10 @@ namespace DuneSession.Tests
 
             for (int i = 0; i < 50; i++)
             {
-                // Probe for a free port, then start a real listener on it.
                 var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
                 int port = ((IPEndPoint)probe.LocalEndPoint!).Port;
-                probe.Close(); // free port for the real listener
+                probe.Close();
 
                 var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
@@ -1795,42 +1604,27 @@ namespace DuneSession.Tests
                 int disconnectedCount = 0;
                 conn1.Disconnected += () => Interlocked.Increment(ref disconnectedCount);
 
-                // Arm a receive so the peer's close is observed and the
-                // connection's IsConnected flips — the reconnect's
-                // "already connected" check then passes.
                 conn1.Transport.ReceiveAsync();
                 serverSocket.Shutdown(SocketShutdown.Both);
                 serverSocket.Close();
                 await WaitFor(() => !conn1.IsConnected, TimeSpan.FromSeconds(10));
 
-                // A fresh listener on the same port for the replacement.
                 listener.Close();
                 var listener2 = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 listener2.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
                 listener2.Bind(new IPEndPoint(IPAddress.Loopback, port));
                 listener2.Listen(1);
-                // Drain the backlog as the replacement connects; a close of the
-                // listener would otherwise leave the accept throwing in the
-                // background (a socket call — guarded at the boundary).
                 _ = Task.Run(() =>
                 {
                     try { listener2.Accept().Close(); } catch { }
                 });
 
-                // Race the successful reconnect against Dispose with a random
-                // spin offset, as in the other hammers: whichever side wins,
-                // the replaced connection must end disposed.
                 var t1 = Task.Run(() => connector.TryConnect("127.0.0.1", port, out _));
                 if (i % 3 != 0)
                     Thread.SpinWait(rng.Next(1, 50));
                 var t2 = Task.Run(() => connector.Dispose());
-                // Any escape (from either side of the race) rethrows here and
-                // fails the test.
                 await Task.WhenAll(t1, t2).WaitAsync(TimeSpan.FromSeconds(10));
 
-                // The old connection's socket must be closed whichever side
-                // won; wait for it, as the Connection race pin does (the
-                // late completion may still be settling).
                 var oldSocket = (Socket)socketField.GetValue(conn1)!;
                 await WaitFor(() =>
                 {
@@ -1839,9 +1633,6 @@ namespace DuneSession.Tests
                     catch { return false; }
                 }, TimeSpan.FromSeconds(10));
 
-                // Exactly-once report no matter which disposer won: the
-                // report runs inside the dispose that closes the socket, so
-                // once the probe passes, the count is settled.
                 Assert.Equal(1, disconnectedCount);
                 Assert.False(connector.IsConnected);
 
@@ -1849,7 +1640,6 @@ namespace DuneSession.Tests
             }
         }
 
-        // --- Connection: Dispose racing a started disconnect (the issue window) ---
 
         /// <summary>
         /// Stress pin for the dispose/disconnect hold: with Dispose racing a
@@ -1883,15 +1673,9 @@ namespace DuneSession.Tests
                     conn.Dispose();
                 });
 
-                // An escape (a close that outran the caller's issue) rethrows here.
                 conn.DisconnectAsync();
                 await disposeTask;
 
-                // The socket must be closed no matter which side won: a raced
-                // dispose closes through the protocol, a winning graceful close
-                // settles through its completion. A one-byte send is the probe:
-                // it throws ObjectDisposedException on a closed socket and
-                // cannot block on a live loopback one.
                 var orphan = socketField.GetValue(conn) as Socket;
                 await WaitFor(() =>
                 {
@@ -1901,11 +1685,10 @@ namespace DuneSession.Tests
                 }, TimeSpan.FromSeconds(5));
 
                 Assert.Equal(1, count);
-                conn.Dispose(); // release the transport where the race left it
+                conn.Dispose();
             }
         }
 
-        // --- Connection: Disconnected — exactly once, natural or forced (N6) ---
 
         /// <summary>
         /// Pin for the graceful path (N6): DisconnectAsync → FIN completes → Disconnected
@@ -1925,7 +1708,7 @@ namespace DuneSession.Tests
             await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(conn.IsConnected);
 
-            conn.Dispose(); // force path must not re-fire
+            conn.Dispose();
             await Task.Delay(200);
             Assert.Equal(1, count);
         }
@@ -1945,10 +1728,10 @@ namespace DuneSession.Tests
             var fired = new TaskCompletionSource<bool>();
             conn.Disconnected += () => { count++; fired.TrySetResult(true); };
 
-            conn.DisconnectAsync(); // FIN in flight (may complete synchronously on loopback)
-            conn.Dispose();        // immediately: the force-completion path
+            conn.DisconnectAsync();
+            conn.Dispose();
 
-            await fired.Task.WaitAsync(TimeSpan.FromSeconds(5)); // must never hang
+            await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, count);
         }
 
@@ -1961,9 +1744,6 @@ namespace DuneSession.Tests
         [Fact]
         public async Task Connection_DisconnectAsync_RacingDispose_NoThrowReportOnce()
         {
-            // 100 iterations: the pin's value is the no-throw / exactly-once
-            // assertion on every iteration, and a smaller count keeps the
-            // socket churn this test adds to the suite moderate.
             for (int i = 0; i < 100; i++)
             {
                 using var pair = MakeSocketPair();
@@ -1975,13 +1755,13 @@ namespace DuneSession.Tests
 
                 var t = System.Threading.Tasks.Task.Run(() => conn.DisconnectAsync());
                 if (i % 3 != 0)
-                    Thread.SpinWait(1 + (i % 7)); // vary the interleaving point
+                    Thread.SpinWait(1 + (i % 7));
                 conn.Dispose();
-                await t; // an escape (e.g. the old ObjectDisposedException) fails the test
+                await t;
 
-                await fired.Task.WaitAsync(TimeSpan.FromSeconds(5)); // report must never hang
+                await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 await Task.Delay(1);
-                Assert.Equal(1, count); // exactly once: natural or forced, never both
+                Assert.Equal(1, count);
             }
         }
 
@@ -2007,9 +1787,6 @@ namespace DuneSession.Tests
                 var fired = new TaskCompletionSource<bool>();
                 conn.Disconnected += () => { disconnectedCount++; fired.TrySetResult(true); };
 
-                // One transport start may report at most once, however it
-                // loses the race: entry check, re-read bail, or the settling
-                // completion of an issued operation.
                 int reports = 0;
                 conn.Transport.OnPacketReceiveFailed += (t, e) => Interlocked.Increment(ref reports);
                 conn.Transport.OnPacketSendFailed += (t, s, e) => { Interlocked.Increment(ref reports); s.Release(); };
@@ -2031,31 +1808,21 @@ namespace DuneSession.Tests
                     });
                 }
                 if (i % 3 != 0)
-                    Thread.SpinWait(1 + (i % 7)); // vary the interleaving point
+                    Thread.SpinWait(1 + (i % 7));
                 conn.Dispose();
-                await starter; // an escape fails the test
+                await starter;
 
-                await fired.Task.WaitAsync(TimeSpan.FromSeconds(5)); // must never hang
+                await fired.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(conn.Transport.IsDisposed);
 
-                // Settle whatever the dispose left in flight: closing the peer
-                // ends the operation, and its settling completion closes the
-                // socket the dispose deferred to it.
                 pair.Server.Close();
                 await WaitFor(() => !conn.Transport.ReceiveArmed && !conn.Transport.SendArmed, TimeSpan.FromSeconds(5));
 
-                Assert.Equal(1, disconnectedCount); // exactly once, never both
+                Assert.Equal(1, disconnectedCount);
                 Assert.True(reports <= 1, $"a single start reported {reports} times");
             }
         }
 
-        // --- Connection teardown race stress (P2) ---
-        // The close/disconnect protocol is lock-free and its safety argument
-        // lives in the code comments. These tests pin that argument: they drive
-        // only the public contract (DisconnectAsync / Dispose, the transport's
-        // ops and the Disconnected report) on real loopback sockets, so a future
-        // edit that breaks "a close never outruns a claimed starter" trips one.
-        // WaitFor throws on timeout, so a deadlock in the protocol fails loudly.
 
         [Fact]
         public async Task Connection_DisconnectAndDispose_Raced_ReportsExactlyOnce()
@@ -2070,12 +1837,8 @@ namespace DuneSession.Tests
                     var conn = new Connection(pair.Client);
                     conn.Disconnected += () => Interlocked.Increment(ref reported);
 
-                    // Arm a receive so the close has an in-flight transport op to
-                    // run over: a receive stays pending until the socket dies.
                     conn.Transport.ReceiveAsync();
 
-                    // Race the two teardown entry points on different threads.
-                    // WaitAsync guards against a regression that deadlocks the race.
                     var settle = Task.WhenAll(
                         Task.Run(() => conn.DisconnectAsync()),
                         Task.Run(() => conn.Dispose()));
@@ -2101,10 +1864,9 @@ namespace DuneSession.Tests
             var conn = new Connection(pair.Client);
             conn.Disconnected += () => Interlocked.Increment(ref reported);
 
-            conn.Transport.ReceiveAsync(); // in-flight receive
+            conn.Transport.ReceiveAsync();
             conn.DisconnectAsync();
 
-            // The graceful close runs over the in-flight receive and settles it.
             await WaitFor(() => !conn.IsConnected && reported >= 1, TimeSpan.FromSeconds(5));
             Assert.Equal(1, reported);
             conn.Dispose();
@@ -2118,8 +1880,8 @@ namespace DuneSession.Tests
             var conn = new Connection(pair.Client);
             conn.Disconnected += () => Interlocked.Increment(ref reported);
 
-            conn.Transport.ReceiveAsync(); // in-flight receive
-            conn.Dispose(); // force close runs over the in-flight receive; must not hang
+            conn.Transport.ReceiveAsync();
+            conn.Dispose();
 
             await WaitFor(() => conn.Transport.IsDisposed && reported >= 1, TimeSpan.FromSeconds(5));
             Assert.Equal(1, reported);
@@ -2136,12 +1898,11 @@ namespace DuneSession.Tests
 
             conn.DisconnectAsync();
             await WaitFor(() => !conn.IsConnected && reported >= 1, TimeSpan.FromSeconds(5));
-            conn.Dispose(); // force path after the natural one: must not re-fire
+            conn.Dispose();
             await Task.Delay(100);
             Assert.Equal(1, reported);
         }
 
-        // --- Helper ---
         /// <summary>
         /// A connector asked to connect again after each delivery: forty attempts, forty
         /// connections delivered, each one replacing (and disposing) the one before it.
@@ -2186,7 +1947,7 @@ namespace DuneSession.Tests
                         lock (acceptedGate) accepted.Add(peer);
                     }
                 }
-                catch (SocketException) { }   // the listener is closed when the test is done
+                catch (SocketException) { }
             });
 
             const int rounds = 40;
@@ -2218,8 +1979,6 @@ namespace DuneSession.Tests
                         break;
                     }
 
-                    // Release the connector to accept the next attempt, and with it return this
-                    // attempt's event object to the cache the next one borrows.
                     IConnection current;
                     lock (gate) current = delivered[delivered.Count - 1];
                     current.Dispose();

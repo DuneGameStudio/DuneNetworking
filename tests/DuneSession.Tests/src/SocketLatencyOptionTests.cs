@@ -22,9 +22,6 @@ namespace DuneSession.Tests
         [Fact]
         public void AConnectionCarriesTheLatencyOption_WhetherTheSocketWasAcceptedOrConnected()
         {
-            // An accepted socket is what a listener hands out; both halves of the pair are checked
-            // because the same constructor serves both and a difference between them would be a
-            // connection whose latency depends on which end dialled.
             var (client, accepted) = SocketPair();
             try
             {
@@ -61,11 +58,6 @@ namespace DuneSession.Tests
         [Fact]
         public void ASocketThatRefusesTheOption_StillBuildsAConnection()
         {
-            // The option is set inside the accept path, on a socket-completion thread, where a throw
-            // from a per-connection object has nothing above it that can catch. A socket too far gone
-            // to accept a tuning knob must not take the process down with it — and it is not a
-            // construction failure either, because that socket will report its real trouble on its
-            // first operation.
             var (client, accepted) = SocketPair();
             try
             {

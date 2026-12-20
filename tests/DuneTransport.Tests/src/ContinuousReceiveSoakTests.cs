@@ -37,13 +37,10 @@ namespace DuneTransport.Tests
     public class ContinuousReceiveSoakTests
     {
         private const int Payload = 32;
-        private const int WireBytes = Payload + 2;      // 2-byte little-endian length prefix
+        private const int WireBytes = Payload + 2;
         private const int BurstFrames = 50_000;
         private const int StackDepthCeiling = 4;
 
-        // ------------------------------------------------------------------
-        // The mode doing its job: one arm, the whole burst, nothing growing.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void OneArmCallDeliversTheWholeBurst_OnOneFrame()
@@ -57,9 +54,6 @@ namespace DuneTransport.Tests
             var reports = new List<TransportError>();
             var gate = new object();
 
-            // Note what the handler does NOT do: it never calls ReceiveAsync. Every read after the
-            // first one was armed by the transport's own pump, so a mode that quietly stopped
-            // pumping delivers one packet and then goes silent — which is what this asserts on.
             reader.OnPacketReceived += (_, segment) =>
             {
                 int level = ++depth;
@@ -94,7 +88,7 @@ namespace DuneTransport.Tests
                 {
                     BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(0, 2), Payload);
                     BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(2, 8), seq);
-                    writer.Send(frame, SocketFlags.None);   // blocking: keeps the reader's queue full
+                    writer.Send(frame, SocketFlags.None);
                 }
                 writer.Shutdown(SocketShutdown.Send);
             });
@@ -109,19 +103,10 @@ namespace DuneTransport.Tests
             Assert.True(Volatile.Read(ref outOfOrder) == 0,
                 "the pump reordered or lost a packet: two reads were live at once");
 
-            // The stack: the pump runs on the frame that has been delivering since the first
-            // packet, so a saturated peer costs nothing per packet. This is the same hazard that
-            // aborted the process at roughly 8,000 packets before the re-arm was carried by the
-            // loop; a pump written as a call to itself would fail here rather than in production.
             Assert.True(maxDepth <= StackDepthCeiling,
                 $"delivery nested {maxDepth} frames deep; one arm must deliver a burst on one frame "
                 + "(measured 1 here, the same as the re-arm loop in InlineCompletionSoakTests)");
 
-            // The burst ends in exactly one report — the FIN. Anything else in here (a spurious
-            // PoolExhausted, a ReceiveAlreadyPending from the pump fighting itself) would be a
-            // second owner of the same slot, and the packet ordering above would already have
-            // noticed. Waited for, for the reason spelled out in InlineCompletionSoakTests: the
-            // FIN is one event behind the last delivery.
             Assert.True(WaitUntil(() => { lock (gate) return reports.Count > 0; }, 15_000),
                 "the FIN never arrived as a report after the whole burst was delivered");
             lock (gate)
@@ -135,10 +120,6 @@ namespace DuneTransport.Tests
         [Fact]
         public void ContinuousModeWithAReArmingHandler_DeliversEveryPacket_AndReportsNothing()
         {
-            // The two ways to keep reading, on at once: a handler written before this mode existed
-            // still re-arms from the callback, and the re-arm is honoured first, so the pump stands
-            // down for that packet instead of declining against a slot the handler just took. If
-            // that handshake were wrong this either reports ReceiveAlreadyPending or stalls.
             var (writer, readerSocket) = Pair();
             using var reader = new TransportLib(readerSocket,
                 new TransportOptions { SegmentSize = 128, SegmentCount = 16 });
@@ -200,9 +181,6 @@ namespace DuneTransport.Tests
             writer.Dispose();
         }
 
-        // ------------------------------------------------------------------
-        // Backpressure: a subscriber that falls behind stops the pump, once, visibly.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void PoolExhaustionStopsThePump_ReportsOnce_AndOneArmResumesThePumping()
@@ -216,9 +194,6 @@ namespace DuneTransport.Tests
             var reports = new List<TransportError>();
             int delivered = 0;
 
-            // A subscriber that never releases: it fills the pool with its own payloads, which is
-            // the only way backpressure shows up here, and the pump must stop rather than spin,
-            // drop, or wait.
             reader.OnPacketReceived += (_, segment) =>
             {
                 lock (gate) held.Add(segment);
@@ -226,7 +201,6 @@ namespace DuneTransport.Tests
             };
             reader.OnPacketReceiveFailed += (_, error) => { lock (gate) reports.Add(error); };
 
-            // Enough frames to outrun four slots and still have some queued for the resume.
             var frames = new List<byte[]>();
             for (int seq = 0; seq < 6; seq++)
             {
@@ -239,39 +213,26 @@ namespace DuneTransport.Tests
 
             Assert.Equal(TransportError.None, reader.ReceiveContinuousAsync());
 
-            // Steady state in this mode: every delivered payload the subscriber keeps, plus one
-            // slot in flight for the read the pump just armed. A pool of 4 therefore carries the
-            // fourth delivery and no fifth — the header slot is handed to the payload slot inside
-            // one packet, so the pool is exactly full at the fourth delivery, and the pump's next
-            // begin is what cannot be honoured.
             Assert.True(WaitUntil(() => CountReports(gate, reports, TransportError.PoolExhausted) >= 1, 15_000),
                 $"the pump ran dry without saying so (delivered={Volatile.Read(ref delivered)}, "
                 + $"free={FreeSlots(reader, "_receiveBuffer")})");
             int stalledAt = Volatile.Read(ref delivered);
             Assert.Equal(4, stalledAt);
 
-            // Once — not per attempt. A pump that retried and re-reported would turn a full pool
-            // into an event storm on a connection that is merely slow.
             Thread.Sleep(200);
             Assert.Equal(1, CountReports(gate, reports, TransportError.PoolExhausted));
             Assert.Equal(stalledAt, Volatile.Read(ref delivered));
             Assert.True(reader.IsContinuousReceive,
                 "backpressure is not the end of the mode: the application is expected to resume it");
 
-            // Resume: free one slot and arm one read by hand. The mode stayed on record, so that
-            // one read is enough to put the pump back in charge of everything after it.
             Segment toFree;
             lock (gate) toFree = held[0];
             toFree.Release();
             Assert.Equal(TransportError.None, reader.ReceiveAsync());
 
-            // One freed slot buys exactly one more delivery before the pump is dry again, which is
-            // the arithmetic that says it resumed rather than merely completing the read this call
-            // armed: the sixth packet arrives because the pump is pumping, not because anyone asked.
             Assert.True(WaitUntil(() => Volatile.Read(ref delivered) >= stalledAt + 1, 15_000),
                 $"arming one read did not restart the pump (delivered={Volatile.Read(ref delivered)})");
 
-            // And it dries again the same way, once: two stalls, two reports, no more.
             Assert.True(WaitUntil(() => CountReports(gate, reports, TransportError.PoolExhausted) == 2, 15_000),
                 "the resumed pump did not report its second stall");
             Assert.Equal(5, Volatile.Read(ref delivered));
@@ -285,9 +246,6 @@ namespace DuneTransport.Tests
             writer.Dispose();
         }
 
-        // ------------------------------------------------------------------
-        // Teardown: closing from inside the handler still ends everything.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void DisposingFromTheDeliveryCallback_Returns_AndEveryReceiveSlotIsBack()
@@ -307,11 +265,6 @@ namespace DuneTransport.Tests
                 Interlocked.Increment(ref delivered);
                 segment.Release();
 
-                // A handler that ends its own connection is ordinary — "go away" is a packet — and
-                // the pump has to be closeable in the middle of it. The wait is bounded so a
-                // deadlock fails with a message instead of hanging the run: CloseSocket holds for
-                // a claim, and the mode's claim is taken after this callback returns, so the one
-                // thing this must never do is wait for a pump that cannot run until this returns.
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
                 var closer = new Thread(() =>
                 {
@@ -340,21 +293,14 @@ namespace DuneTransport.Tests
             Assert.False(reader.IsConnected);
             Assert.False(reader.ReceiveArmed, "the pump left a slot claimed after the connection ended");
 
-            // The whole point of the parked-claim machinery, in bookkeeping form: nothing is left
-            // leased out of the receive pool once the connection is closed, pump and all.
             Assert.True(WaitUntil(() => FreeSlots(reader, "_receiveBuffer") == baseline, 5_000),
                 $"slots outstanding after close: free={FreeSlots(reader, "_receiveBuffer")} baseline={baseline}");
 
-            // And after the close the mode is inert rather than dangerous: no read, no lease, and
-            // the answer is the one the answer channel promises.
             Assert.Equal(TransportError.ObjectDisposed, reader.ReceiveAsync());
             Assert.Equal(baseline, FreeSlots(reader, "_receiveBuffer"));
             writer.Dispose();
         }
 
-        // ------------------------------------------------------------------
-        // Withdrawing the mode, and the answer channel.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void StoppingThePumpMidPacket_KeepsThePacket_AndTheNextReadIsTheApplications()
@@ -385,9 +331,6 @@ namespace DuneTransport.Tests
 
             Assert.Equal(TransportError.None, reader.ReceiveContinuousAsync());
 
-            // The withdrawal takes effect after the packet in hand: the pump reads the flag when
-            // the callback has returned, so the delivery that stopped it is still delivered in
-            // full, and nothing after it is read at all.
             Assert.True(WaitUntil(() => Volatile.Read(ref delivered) >= 1, 15_000), "no delivery");
             Thread.Sleep(300);
             Assert.True(Volatile.Read(ref firstStopSaid) == 1,
@@ -396,8 +339,6 @@ namespace DuneTransport.Tests
             Assert.False(reader.IsContinuousReceive);
             Assert.False(reader.StopContinuousReceive(), "the mode was already off, and that must be said");
 
-            // Off means off: an explicit arm now delivers exactly one more packet and stops again,
-            // because the pump is no longer in charge.
             Assert.Equal(TransportError.None, reader.ReceiveAsync());
             Assert.True(WaitUntil(() => Volatile.Read(ref delivered) >= 2, 15_000),
                 "the explicit arm did not deliver the next packet");
@@ -411,17 +352,10 @@ namespace DuneTransport.Tests
         [Fact]
         public void ADeclinedStart_LeavesTheModeExactlyAsItFoundIt()
         {
-            // The answer channel applies to this mode the way it applies to every other start: a
-            // caller told "no" fired no event, armed no read, and — because this mode is state —
-            // is not left holding a mode it never asked for either.
             var (writer, readerSocket) = Pair();
             using var reader = new TransportLib(readerSocket,
                 new TransportOptions { SegmentSize = 128, SegmentCount = 4 });
 
-            // Half one — declined, and the mode was off when this call arrived: it goes back off.
-            // Leaving it on would be the worst of both: no read armed by this call, and a mode on
-            // record that the caller believes it asked for, so the caller waits for packets the
-            // transport will never queue for it.
             Assert.Equal(TransportError.None, reader.ReceiveAsync());
             Assert.False(reader.IsContinuousReceive);
             Assert.Equal(TransportError.ReceiveAlreadyPending, reader.ReceiveContinuousAsync());
@@ -429,8 +363,6 @@ namespace DuneTransport.Tests
                 "a declined start turned the mode on anyway: a hand-armed reader would then find the "
                 + "pump withdrawn and no mode to restart");
 
-            // Half two — declined, and the mode was already on: it stays on, because the pump has a
-            // read in flight to pump and this call was only ever an extra arm.
             var (writerOn, onSocket) = Pair();
             using var onReader = new TransportLib(onSocket,
                 new TransportOptions { SegmentSize = 128, SegmentCount = 4 });
@@ -440,8 +372,6 @@ namespace DuneTransport.Tests
             Assert.True(onReader.IsContinuousReceive,
                 "a refused extra arm withdrew a mode that had a read in flight behind it");
 
-            // Declined because the transport is gone: no mode is left set on a dead transport, so a
-            // caller that inspects the transport it was refused on sees the truth.
             var (writer2, deadSocket) = Pair();
             var dead = new TransportLib(deadSocket, new TransportOptions { SegmentSize = 128, SegmentCount = 4 });
             dead.Dispose();
@@ -452,9 +382,6 @@ namespace DuneTransport.Tests
             writer2.Dispose();
         }
 
-        // ------------------------------------------------------------------
-        // Helpers
-        // ------------------------------------------------------------------
 
         private static int CountReports(object gate, List<TransportError> reports, TransportError wanted)
         {

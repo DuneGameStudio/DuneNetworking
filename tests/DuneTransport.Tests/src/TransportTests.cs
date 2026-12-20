@@ -15,7 +15,7 @@ namespace DuneTransport.Tests
 {
     public class SocketPairFixture : IDisposable
     {
-        public Socket ServerConn { get; }  // Accepted connection (for sending to client)
+        public Socket ServerConn { get; }
         public Socket Client { get; }
         private readonly Socket _listener;
 
@@ -77,15 +77,11 @@ namespace DuneTransport.Tests
         {
             using var pair = new SocketPairFixture();
 
-            // Default pool is 8192 / 32 = 256-byte segments; the 2-byte length
-            // prefix is reserved up front, so the payload slice is 254 bytes.
             using var defaultTransport = new global::DuneTransport.Transport.Transport(pair.Client);
             Assert.True(defaultTransport.TryReserveSendPacket(out Segment defaultSegment));
             Assert.Equal(254, defaultSegment.Memory.Length);
             defaultSegment.Release();
 
-            // A larger pool lifts the maximum packet size: 4096-byte segments
-            // leave 4094 bytes for the payload.
             var options = new TransportOptions { SegmentSize = 4096, SegmentCount = 4 };
             using var customTransport = new global::DuneTransport.Transport.Transport(pair.Client, options);
             Assert.True(customTransport.TryReserveSendPacket(out Segment customSegment));
@@ -103,10 +99,6 @@ namespace DuneTransport.Tests
             var announced = false;
             transport.OnPacketReceiveFailed += (t, e) => announced = true;
 
-            // A decline answers the call that asked; it does not announce itself. The
-            // caller is on the thread that has to decide what to do next, and an event
-            // would additionally require somebody to be subscribed for the answer to
-            // exist at all.
             Assert.Equal(TransportError.ObjectDisposed, transport.ReceiveAsync());
             Assert.False(announced, "a synchronous decline must not fire OnPacketReceiveFailed");
         }
@@ -117,15 +109,9 @@ namespace DuneTransport.Tests
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
-            // The owner (the test, standing in for Connection) is the only side
-            // that may close the socket, and it marks the transport dead before
-            // doing so — a closed socket cannot be detected afterwards, so the
-            // mark is how a later start learns the socket is gone.
             transport.MarkDisconnected();
             pair.Client.Close();
 
-            // The entry check declines the start instead of throwing on the closed
-            // socket — and it declines by returning, not by announcing.
             var announced = false;
             transport.OnPacketReceiveFailed += (t, e) => announced = true;
 
@@ -142,7 +128,7 @@ namespace DuneTransport.Tests
             var announced = false;
             transport.OnPacketReceiveFailed += (t, e) => announced = true;
 
-            Assert.Equal(TransportError.None, transport.ReceiveAsync()); // armed
+            Assert.Equal(TransportError.None, transport.ReceiveAsync());
             Assert.Equal(TransportError.ReceiveAlreadyPending, transport.ReceiveAsync());
             Assert.False(announced, "the single-flight decline must not fire OnPacketReceiveFailed");
             transport.Dispose();
@@ -185,7 +171,7 @@ namespace DuneTransport.Tests
             transport.OnPacketReceiveFailed += (t, e) => tcs.TrySetResult(e);
             transport.ReceiveAsync();
 
-            byte[] header = new byte[2]; // 0x0000 = length 0
+            byte[] header = new byte[2];
             pair.ServerConn.Send(header);
 
             var error = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -203,7 +189,6 @@ namespace DuneTransport.Tests
             transport.OnPacketReceiveFailed += (t, e) => tcs.TrySetResult(e);
             transport.ReceiveAsync();
 
-            // 257 bytes > 256 segment size
             byte[] header = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(), 257);
             byte[] payload = new byte[257];
@@ -226,7 +211,6 @@ namespace DuneTransport.Tests
             transport.OnPacketReceiveFailed += (t, e) => tcs.SetException(new Exception(e.ToString()));
             transport.ReceiveAsync();
 
-            // Send a 3-byte payload: header (0x03) + payload (AA, BB, CC)
             byte[] header = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(), 3);
             byte[] payload = new byte[] { 0xAA, 0xBB, 0xCC };
@@ -253,8 +237,6 @@ namespace DuneTransport.Tests
             var announced = false;
             transport.OnPacketSendFailed += (t, s, e) => announced = true;
 
-            // SegmentIndex == 0 is not a leased segment: the claim is given straight
-            // back and the caller is told, in its own frame, that nothing was sent.
             Assert.Equal(TransportError.InvalidSegment, transport.SendAsync(default(Segment), 100));
             Assert.False(announced, "a synchronous decline must not fire OnPacketSendFailed");
             Assert.False(transport.SendArmed, "a declined send must leave the single-flight slot free");
@@ -290,14 +272,9 @@ namespace DuneTransport.Tests
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
-            // The owner marks the transport dead and closes the socket (see
-            // Transport_ReceiveAsync_SocketClosedByOwner_FiresSocketDisconnected).
             transport.MarkDisconnected();
             pair.Client.Close();
 
-            // The decline never took the segment, so the caller must still be holding
-            // it: the pool says the slot is leased until the caller releases it. Anyone
-            // releasing it here instead would be a double release.
             var announced = false;
             transport.OnPacketSendFailed += (t, s, e) => announced = true;
 
@@ -344,7 +321,7 @@ namespace DuneTransport.Tests
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
             transport.Dispose();
-            transport.Dispose(); // Should not throw
+            transport.Dispose();
             Assert.True(transport.IsDisposed);
         }
 
@@ -404,7 +381,6 @@ namespace DuneTransport.Tests
         [Fact]
         public async Task Transport_SendReceive_RoundTrip()
         {
-            // Two sockets connected, each with its own Transport
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -424,7 +400,6 @@ namespace DuneTransport.Tests
             clientTransport.OnPacketReceived += (t, seg) => tcsClientReceive.TrySetResult(seg);
             serverTransport.OnPacketReceived += (t, seg) => tcsServerReceive.TrySetResult(seg);
 
-            // Client sends to server
             byte[] clientPayload = { 0x11, 0x22, 0x33 };
             if (clientTransport.TryReserveSendPacket(out var cSeg))
             {
@@ -438,7 +413,6 @@ namespace DuneTransport.Tests
             Assert.Equal(0x11, serverSeg.Memory.Span[0]);
             serverSeg.Release();
 
-            // Server sends back to client
             byte[] serverPayload = { 0x44, 0x55, 0x66 };
             if (serverTransport.TryReserveSendPacket(out var sSeg))
             {
@@ -461,7 +435,6 @@ namespace DuneTransport.Tests
         [Fact]
         public async Task Transport_SendAsync_BothSequential_AfterFirstCompletes()
         {
-            // On loopback, sends complete synchronously, so sequential sends both succeed
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
@@ -472,17 +445,14 @@ namespace DuneTransport.Tests
             TransportError? error = null;
             transport.OnPacketSendFailed += (t, s, e) => { error = e; s.Release(); };
 
-            // First send
             if (transport.TryReserveSendPacket(out var seg1))
             {
                 seg1.Memory.Span[0] = 0x01;
                 transport.SendAsync(seg1, 1);
             }
 
-            // Wait for first send to complete
             await sentTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Second send - should succeed because first completed
             if (transport.TryReserveSendPacket(out var seg2))
             {
                 seg2.Memory.Span[0] = 0x02;
@@ -497,7 +467,6 @@ namespace DuneTransport.Tests
         [Fact]
         public async Task Transport_SendAsync_RoundTrip_WithOnPacketSent()
         {
-            // Verify OnPacketSent fires after actual send completion over real sockets
             var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
             listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -526,10 +495,8 @@ namespace DuneTransport.Tests
                 clientTransport.SendAsync(seg, payload.Length);
             }
 
-            // Verify send completed
             await tcsSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Verify receive on server side
             var received = await tcsReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(3, received.Memory.Length);
             Assert.Equal(0xAA, received.Memory.Span[0]);
@@ -557,14 +524,9 @@ namespace DuneTransport.Tests
         [Fact]
         public void Transport_SendAsync_WhileSendPending_DeclinesSecondWithAlreadyPending()
         {
-            // This test once asked for a 1 MB segment to get a payload big enough to stall in a
-            // 4 KB socket. The transport no longer accepts a slot the 2-byte length prefix cannot
-            // address, so the largest frameable payload is what has to do the work — and it still
-            // outruns the socket buffers set below by an order of magnitude, so the premise holds
-            // for the same reason it always did.
             using var pair = new SocketPairFixture();
-            pair.Client.SendBufferSize = 4096;          // ask small; even the OS floor
-            pair.ServerConn.ReceiveBufferSize = 4096;   // cannot hold it unread
+            pair.Client.SendBufferSize = 4096;
+            pair.ServerConn.ReceiveBufferSize = 4096;
 
             using var transport = new global::DuneTransport.Transport.Transport(
                 pair.Client, new TransportOptions
@@ -579,7 +541,6 @@ namespace DuneTransport.Tests
             Assert.True(transport.TryReserveSendPacket(out var big));
             big.Memory.Span[0] = 0x01;
 
-            // Nobody is reading the server side, so this stays in flight.
             Assert.Equal(TransportError.None, transport.SendAsync(big, transport.MaxPacketSize));
             Assert.True(transport.SendArmed,
                 "the oversized send did not stay in flight — the test lost its premise");
@@ -604,20 +565,16 @@ namespace DuneTransport.Tests
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
-            // Detect FIN on receive to set _isConnected = false
             var tcsReceive = new TaskCompletionSource<TransportError>();
             transport.OnPacketReceiveFailed += (t, e) => tcsReceive.TrySetResult(e);
             transport.ReceiveAsync();
 
-            // Remote closes
             pair.ServerConn.Shutdown(SocketShutdown.Both);
             pair.ServerConn.Close();
 
             var recvError = await tcsReceive.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(TransportError.SocketDisconnected, recvError);
 
-            // A send now declines, on the spot, with no event — and the segment is
-            // still the caller's, which is the whole point of declining by return.
             var announced = false;
             transport.OnPacketSendFailed += (t, s, e) => announced = true;
 
@@ -640,7 +597,6 @@ namespace DuneTransport.Tests
             using var pair = new SocketPairFixture();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
-            // Detect FIN on receive to set _isConnected = false
             var tcsReceive = new TaskCompletionSource<TransportError>();
             transport.OnPacketReceiveFailed += (t, e) => tcsReceive.TrySetResult(e);
             transport.ReceiveAsync();
@@ -650,9 +606,6 @@ namespace DuneTransport.Tests
 
             await tcsReceive.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Arming another receive declines with no event: the FIN was reported once,
-            // asynchronously, when it arrived; this is only the caller being told its new
-            // attempt was refused.
             var announced = false;
             transport.OnPacketReceiveFailed += (t, e) => announced = true;
 
@@ -673,31 +626,26 @@ namespace DuneTransport.Tests
 
             var receivedPackets = new List<Segment>();
 
-            // First receive
             var tcs1 = new TaskCompletionSource<Segment>();
             transport.OnPacketReceived += (t, seg) => tcs1.TrySetResult(seg);
             transport.OnPacketReceiveFailed += (t, e) => tcs1.SetException(new Exception($"Receive failed: {e}"));
             transport.ReceiveAsync();
 
-            // Send first packet
             byte[] header1 = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header1.AsSpan(), 3);
             pair.ServerConn.Send(header1);
             pair.ServerConn.Send(new byte[] { 0x11, 0x22, 0x33 });
 
-            // Wait for first packet
             var seg1 = await tcs1.Task.WaitAsync(TimeSpan.FromSeconds(5));
             receivedPackets.Add(seg1);
             Assert.Equal(0x11, receivedPackets[0].Memory.Span[0]);
             receivedPackets[0].Release();
 
-            // Second receive - should work after first completed
             var tcs2 = new TaskCompletionSource<Segment>();
             transport.OnPacketReceived += (t, seg) => tcs2.TrySetResult(seg);
             transport.OnPacketReceiveFailed += (t, e) => tcs2.SetException(new Exception($"Receive failed: {e}"));
             transport.ReceiveAsync();
 
-            // Send second packet
             byte[] header2 = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header2.AsSpan(), 3);
             pair.ServerConn.Send(header2);
@@ -780,14 +728,12 @@ namespace DuneTransport.Tests
                 receivedPackets.Add(seg);
                 packetCount++;
 
-                // Continue receiving from within the handler
                 if (packetCount < 2)
                     t.ReceiveAsync();
             };
 
             transport.ReceiveAsync();
 
-            // Send two packets
             byte[] header1 = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header1.AsSpan(), 3);
             pair.ServerConn.Send(header1);
@@ -800,7 +746,6 @@ namespace DuneTransport.Tests
             pair.ServerConn.Send(header2);
             pair.ServerConn.Send(new byte[] { 0xAA, 0xBB });
 
-            // Wait for both packets to be processed
             while (receivedPackets.Count < 2 && packetCount < 3)
                 await Task.Delay(50);
 
@@ -834,12 +779,10 @@ namespace DuneTransport.Tests
             var clientTransport = new global::DuneTransport.Transport.Transport(client);
             var serverTransport = new global::DuneTransport.Transport.Transport(server);
 
-            // Server starts receiving
             var tcsReceived = new TaskCompletionSource<Segment>();
             serverTransport.OnPacketReceived += (t, seg) => tcsReceived.TrySetResult(seg);
             serverTransport.ReceiveAsync();
 
-            // Client sends
             byte[] payload = { 0x11, 0x22, 0x33 };
             if (clientTransport.TryReserveSendPacket(out var seg))
             {
@@ -847,7 +790,6 @@ namespace DuneTransport.Tests
                 clientTransport.SendAsync(seg, payload.Length);
             }
 
-            // Server should receive
             var received = await tcsReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(3, received.Memory.Length);
             Assert.Equal(0x11, received.Memory.Span[0]);
@@ -882,7 +824,6 @@ namespace DuneTransport.Tests
             transport.OnPacketReceiveFailed += (t, e) => allDone.SetException(new Exception($"Receive failed: {e}"));
             transport.ReceiveAsync();
 
-            // Send 5 packets rapidly
             for (int i = 0; i < 5; i++)
             {
                 byte[] header = new byte[2];
@@ -973,15 +914,6 @@ namespace DuneTransport.Tests
             Assert.True(transport.IsDisposed);
         }
 
-        // A second closed-by-owner test used to live here, with the summary that used to head it
-        // (a send started after the owner closed the socket is rejected by the entry check with a
-        // disconnect report, synchronously, with no socket operation issued) — that summary is not
-        // left standing as a doc comment, because a doc comment with no member under it describes
-        // the test that is gone and reads as documentation for whatever is typed below it. It was a byte-for-byte twin of
-        // Transport_SendAsync_SocketClosedByOwner_DeclinesAndLeavesSegmentWithCaller above
-        // (same setup, same call, same expectation): coverage that looked like two cases and
-        // was one, and both of its expectations — an event, and the subscriber releasing the
-        // segment — belong to the contract this file no longer tests.
 
         /// <summary>
         /// A fully leased receive pool refuses the next arm. The refusal is a return value
@@ -997,11 +929,11 @@ namespace DuneTransport.Tests
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
 
             var held = new List<Segment>();
-            int rearmResult = (int)TransportError.None; // Volatile needs an int-sized field
+            int rearmResult = (int)TransportError.None;
             transport.OnPacketReceived += (t, seg) =>
             {
-                lock (held) held.Add(seg);            // keep it leased: this drains the pool
-                var result = t.ReceiveAsync();        // the pipeline re-arms from the handler
+                lock (held) held.Add(seg);
+                var result = t.ReceiveAsync();
                 if (result != TransportError.None) Volatile.Write(ref rearmResult, (int)result);
             };
 
@@ -1034,13 +966,6 @@ namespace DuneTransport.Tests
             transport.Dispose();
         }
 
-        // A "payload pool exhausted" test used to live here as well. It was a byte-for-byte
-        // twin of the test above (same setup, same traffic, same wait), so the payload branch
-        // it appeared to cover was never exercised: the header segment is released before the
-        // payload segment is reserved, which leaves at least one slot free for that reserve on
-        // a single thread. That branch is only reachable when another thread takes the
-        // just-freed slot — concurrent delivery — so it is documented here rather than
-        // pretended to be covered.
 
         /// <summary>
         /// Verifies that IssueReceive handles SocketException gracefully.
@@ -1057,7 +982,6 @@ namespace DuneTransport.Tests
 
             transport.ReceiveAsync();
 
-            // Close the socket to trigger ObjectDisposedException on next receive
             pair.Client.Close();
 
             var error = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1090,13 +1014,9 @@ namespace DuneTransport.Tests
             };
             transport.ReceiveAsync();
 
-            // Close the remote end: the in-flight receive observes the FIN
-            // (zero bytes) and marks the transport disconnected.
             pair.ServerConn.Close();
             await finSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // The FIN was the asynchronous news; this is a fresh call being answered.
-            // No event, and the segment stays leased until this caller releases it.
             var announced = false;
             transport.OnPacketSendFailed += (t, seg, e) => announced = true;
 
@@ -1113,16 +1033,6 @@ namespace DuneTransport.Tests
             transport.Dispose();
         }
 
-        // HISTORICAL NOTE (2026-10-18): this file once carried a placeholder
-        // "NOT IMPLEMENTED BY DECISION" test documenting a bare defensive
-        // catch in IssueReceive. That catch has since been removed: every
-        // branch of ProcessReceive settles the in-flight flag and the segment
-        // before it fires any report, so the catch's re-release and
-        // re-clear were no-ops and its only real effect was the rethrow,
-        // which happens without it. The one throw that can still escape the
-        // loop — a subscriber of a failure report throwing — is a
-        // subscriber bug and is meant to propagate, not to be masked. The
-        // documented gap no longer exists, so the placeholder went with it.
 
         /// <summary>
         /// Verifies that ProcessReceive handles socket errors during receive.
@@ -1133,13 +1043,11 @@ namespace DuneTransport.Tests
         {
             using var pair = new SocketPairFixture();
 
-            // First do a normal receive to get past header phase
             var tcsReceive = new TaskCompletionSource<Segment>();
             var transport = new global::DuneTransport.Transport.Transport(pair.Client);
             transport.OnPacketReceived += (t, seg) => tcsReceive.TrySetResult(seg);
             transport.ReceiveAsync();
 
-            // Send a valid packet to complete the first receive
             byte[] header = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(), 1);
             pair.ServerConn.Send(header);
@@ -1148,8 +1056,6 @@ namespace DuneTransport.Tests
             var seg = await tcsReceive.Task.WaitAsync(TimeSpan.FromSeconds(5));
             seg.Release();
 
-            // Now close the remote end - this triggers FIN -> SocketDisconnected
-            // (This is the correct behavior - remote close = graceful disconnect)
             pair.ServerConn.Close();
 
             var tcsError = new TaskCompletionSource<TransportError>();
@@ -1157,7 +1063,6 @@ namespace DuneTransport.Tests
             transport.ReceiveAsync();
 
             var error = await tcsError.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            // Remote close results in SocketDisconnected, not SocketError
             Assert.Equal(TransportError.SocketDisconnected, error);
 
             transport.Dispose();
@@ -1184,14 +1089,10 @@ namespace DuneTransport.Tests
             pair.ServerConn.Send(header);
             pair.ServerConn.Send(new byte[] { 0x42 });
 
-            // No subscriber at all: the frame is read, has nowhere to go, and must come
-            // back to the pool. Watch the pool rather than an event that cannot fire.
             var deadline = DateTime.UtcNow.AddSeconds(5);
             var inflight = true;
             while (DateTime.UtcNow < deadline)
             {
-                // The transport reports nothing and arms nothing on its own; the payload
-                // segment is the only evidence, so compare against the armed-state slot.
                 if (!transport.ReceiveArmed && FreeSlots(transport, "_receiveBuffer") == baseline)
                 {
                     inflight = false;

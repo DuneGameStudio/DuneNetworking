@@ -42,9 +42,6 @@ namespace DuneTransport.Tests
         private const int SegmentSize = 64;
         private const int Slots = 8;
 
-        // ------------------------------------------------------------------
-        // The reference model: the format, written down independently.
-        // ------------------------------------------------------------------
 
         /// <summary>What a stream must produce: these frames, in order, ending this way —
         /// and whether it stopped with bytes left over, which means mid-frame.</summary>
@@ -76,21 +73,17 @@ namespace DuneTransport.Tests
             }
         }
 
-        // ------------------------------------------------------------------
-        // Directed cases: the boundaries, whatever the random draws do. The
-        // expectations here are hand-written, so they check the model too.
-        // ------------------------------------------------------------------
 
         [Theory]
-        [InlineData(new byte[] { 0x00, 0x00 }, 0, "protocol")]        // zero-length payload
-        [InlineData(new byte[] { 0xFF, 0xFF }, 0, "protocol")]        // 65535: far above a segment
-        [InlineData(new byte[] { 0x41, 0x00 }, 0, "protocol")]        // 65: one above the segment size
-        [InlineData(new byte[] { 0x40, 0x00 }, 0, "fin")]             // exactly a segment declared, never sent
-        [InlineData(new byte[] { 0x01 }, 0, "fin")]                   // half a header
-        [InlineData(new byte[] { }, 0, "fin")]                        // nothing at all
-        [InlineData(new byte[] { 0x04, 0x00, 0x01, 0x02 }, 0, "fin")] // declares 4, carries 2
-        [InlineData(new byte[] { 0x02, 0x00, 0xAA, 0xBB, 0x00 }, 1, "fin")]            // one frame, then half a header
-        [InlineData(new byte[] { 0x02, 0x00, 0xAA, 0xBB, 0x00, 0x00 }, 1, "protocol")] // one frame, then a violation
+        [InlineData(new byte[] { 0x00, 0x00 }, 0, "protocol")]
+        [InlineData(new byte[] { 0xFF, 0xFF }, 0, "protocol")]
+        [InlineData(new byte[] { 0x41, 0x00 }, 0, "protocol")]
+        [InlineData(new byte[] { 0x40, 0x00 }, 0, "fin")]
+        [InlineData(new byte[] { 0x01 }, 0, "fin")]
+        [InlineData(new byte[] { }, 0, "fin")]
+        [InlineData(new byte[] { 0x04, 0x00, 0x01, 0x02 }, 0, "fin")]
+        [InlineData(new byte[] { 0x02, 0x00, 0xAA, 0xBB, 0x00 }, 1, "fin")]
+        [InlineData(new byte[] { 0x02, 0x00, 0xAA, 0xBB, 0x00, 0x00 }, 1, "protocol")]
         public async Task MalformedStream_EndsWhereTheFormatSays(byte[] stream, int expectedFrames, string expectedTerminal)
         {
             var outcome = await RunOne(stream);
@@ -103,9 +96,6 @@ namespace DuneTransport.Tests
         [Fact]
         public async Task ExactSegmentPayload_IsDeliveredWhole()
         {
-            // The legal maximum is a whole segment of payload; one byte more is the violation
-            // case above. This is the boundary from the safe side, with distinct bytes so a
-            // wrong offset inside the slot cannot pass.
             var frame = new byte[2 + SegmentSize];
             frame[0] = (byte)SegmentSize;
             for (int i = 0; i < SegmentSize; i++) frame[2 + i] = (byte)(i + 1);
@@ -117,9 +107,6 @@ namespace DuneTransport.Tests
             Assert.Equal(frame.Skip(2).ToArray(), outcome.Delivered[0]);
         }
 
-        // ------------------------------------------------------------------
-        // The fuzz: random streams, judged against the model.
-        // ------------------------------------------------------------------
 
         [Theory]
         [InlineData(1)]
@@ -178,7 +165,6 @@ namespace DuneTransport.Tests
                 failures.AddRange(outcome.Faults.Select(fault => $"{context}: {fault}"));
             }
 
-            // The fuzz must actually have produced the shapes it claims to have covered.
             Assert.True(protocolEndings > 0,
                 $"seed {seed}: {cases} streams and none was a protocol violation — that path went unfuzzled");
             Assert.True(multiFrameCases > 0,
@@ -191,9 +177,6 @@ namespace DuneTransport.Tests
             Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures.Take(6)));
         }
 
-        // ------------------------------------------------------------------
-        // Running one stream through the real reader
-        // ------------------------------------------------------------------
 
         private sealed class Outcome
         {
@@ -220,8 +203,6 @@ namespace DuneTransport.Tests
                 {
                     var payload = segment.Memory;
 
-                    // Copy before releasing: the slot belongs to the pool the moment it goes
-                    // back, and reading it afterwards would be reading somebody else's frame.
                     var copy = payload.ToArray();
 
                     lock (result)
@@ -233,7 +214,7 @@ namespace DuneTransport.Tests
                     }
 
                     segment.Release();
-                    sender.ReceiveAsync(); // the pump, re-arming from inside the completion
+                    sender.ReceiveAsync();
                     Interlocked.Increment(ref result.Rearms);
                 }
                 catch (Exception ex)
@@ -255,8 +236,6 @@ namespace DuneTransport.Tests
                         _ => error.ToString().ToLowerInvariant(),
                     };
                 }
-                // Terminal by contract: the reader stopped, and restarting it is the application's
-                // decision, not the library's.
             }
 
             transport.OnPacketReceived += OnReceived;
@@ -265,7 +244,7 @@ namespace DuneTransport.Tests
             Assert.Equal(TransportError.None, transport.ReceiveAsync());
 
             if (stream.Length > 0) pair.ServerConn.Send(stream);
-            pair.ServerConn.Shutdown(SocketShutdown.Send); // the end of the stream
+            pair.ServerConn.Shutdown(SocketShutdown.Send);
 
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (true)
@@ -276,7 +255,6 @@ namespace DuneTransport.Tests
                 await Task.Delay(5);
             }
 
-            // Let a stray second report show up before asserting there was not one.
             await Task.Delay(20);
 
             lock (result)
@@ -290,7 +268,6 @@ namespace DuneTransport.Tests
             transport.OnPacketReceived -= OnReceived;
             transport.OnPacketReceiveFailed -= OnFailed;
 
-            // Nothing may still hold a buffer or a claim once the stream has ended.
             Assert.False(transport.ReceiveArmed,
                 $"stream {Describe(stream)} left a receive armed after its terminal report");
             Assert.False(transport.SendArmed, $"stream {Describe(stream)} left a send armed");
@@ -309,10 +286,6 @@ namespace DuneTransport.Tests
             return result;
         }
 
-        // ------------------------------------------------------------------
-        // Stream generation: legal framing, boundary lengths, truncated
-        // frames, and unframed noise.
-        // ------------------------------------------------------------------
 
         /// <summary>
         /// One stream: a guaranteed shape first, then whatever the generator wants. The shape
@@ -325,10 +298,6 @@ namespace DuneTransport.Tests
         {
             var bytes = new List<byte>();
 
-            // A shape that ends the parse (a violation) has to lead, so what follows cannot
-            // hide it. A shape that is about the END of the stream (a truncation) has to
-            // trail, because anything appended after it would simply complete the frame and
-            // quietly undo the case.
             int shape = iteration % 5;
             bool shapeTrailsEnd = shape is 2 or 3;
 
@@ -336,20 +305,20 @@ namespace DuneTransport.Tests
             {
                 switch (shape)
                 {
-                    case 0: // at least two whole frames, so back-to-back framing is always read
+                    case 0:
                         AppendFrame(bytes, random.Next(1, SegmentSize + 1), random);
                         AppendFrame(bytes, random.Next(1, SegmentSize + 1), random);
                         break;
-                    case 1: // a frame, then a length that is not allowed
+                    case 1:
                         AppendFrame(bytes, random.Next(1, SegmentSize + 1), random);
                         AppendHeader(bytes, 0);
                         break;
-                    case 2: // a payload that stops short of its own header
+                    case 2:
                         int declared = random.Next(2, SegmentSize + 1);
                         AppendHeader(bytes, declared);
                         for (int i = 0; i < random.Next(1, declared); i++) bytes.Add((byte)random.Next(0, 256));
                         break;
-                    case 3: // half a header, and the stream ends there
+                    case 3:
                         bytes.Add((byte)random.Next(0, 256));
                         break;
                 }
@@ -360,30 +329,26 @@ namespace DuneTransport.Tests
             int pieces = random.Next(0, 7);
             for (int piece = 0; piece < pieces; piece++)
             {
-                // Weighted towards ordinary framing: the violations, truncations and noise
-                // have to arrive inside a stream that mostly works, because that is where a
-                // reader goes wrong, and a stream that dies on its first byte exercises
-                // almost nothing.
                 switch (random.Next(0, 10))
                 {
-                    case < 5: // a legal frame, any payload size
+                    case < 5:
                         AppendFrame(bytes, random.Next(1, SegmentSize + 1), random);
                         break;
-                    case 5: // the two classic violations
+                    case 5:
                         AppendHeader(bytes, random.Next(0, 2) == 0 ? 0 : SegmentSize + 1);
                         break;
-                    case 6: // above the segment size by a variable margin
+                    case 6:
                         AppendHeader(bytes, SegmentSize + 1 + random.Next(0, 300));
                         break;
-                    case 7: // a header cut in half
+                    case 7:
                         bytes.Add((byte)random.Next(0, 256));
                         break;
-                    case 8: // a frame whose payload never arrives in full
+                    case 8:
                         int declared = random.Next(1, SegmentSize + 1);
                         AppendHeader(bytes, declared);
                         for (int i = 0; i < random.Next(0, declared); i++) bytes.Add((byte)random.Next(0, 256));
                         break;
-                    default: // unframed noise
+                    default:
                         for (int i = 0; i < random.Next(1, 5); i++) bytes.Add((byte)random.Next(0, 256));
                         break;
                 }
@@ -404,8 +369,6 @@ namespace DuneTransport.Tests
         {
             AppendHeader(bytes, length);
 
-            // Distinct-ish bytes, so a frame delivered from the wrong window inside the slot
-            // cannot accidentally compare equal to the one that was sent.
             for (int i = 0; i < length; i++) bytes.Add((byte)random.Next(0, 256));
         }
 

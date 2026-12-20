@@ -48,13 +48,10 @@ namespace DuneTransport.Tests
     public class InlineCompletionSoakTests
     {
         private const int Payload = 32;
-        private const int WireBytes = Payload + 2;      // 2-byte little-endian length prefix
+        private const int WireBytes = Payload + 2;
         private const int BurstFrames = 200_000;
         private const int StackDepthCeiling = 4;
 
-        // ------------------------------------------------------------------
-        // Receiving: a peer with a full queue, re-arming from the callback.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void ReArmingFromTheDeliveryCallback_DeliversABurstOnOneFrame()
@@ -84,8 +81,6 @@ namespace DuneTransport.Tests
                     }
                     Interlocked.Increment(ref delivered);
 
-                    // Release first, then re-arm: the transport owns nothing of this slot
-                    // once the handler says so, and the next read needs a slot back.
                     segment.Release();
                     reader.ReceiveAsync();
                 }
@@ -108,7 +103,7 @@ namespace DuneTransport.Tests
                 {
                     BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(0, 2), Payload);
                     BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(2, 8), seq);
-                    writer.Send(frame, SocketFlags.None);   // blocking: keeps the reader's queue full
+                    writer.Send(frame, SocketFlags.None);
                 }
                 writer.Shutdown(SocketShutdown.Send);
             });
@@ -125,17 +120,9 @@ namespace DuneTransport.Tests
             Assert.True(Volatile.Read(ref delivered) == BurstFrames,
                 $"the burst stopped at {Volatile.Read(ref delivered)} of {BurstFrames} frames");
 
-            // The regression: this used to be unbounded (one frame per packet, abort between
-            // 8,000 and 10,000). Measured with the fix: 1.
             Assert.True(maxDepth <= StackDepthCeiling,
                 $"delivery nested {maxDepth} frames deep; a saturated peer must not grow the stack");
 
-            // The close has to still look like one close: the deferred re-arm must not add
-            // a second report of the same FIN. The FIN report is one event BEHIND the last
-            // delivery — the writer's Shutdown has to reach the peer and be read before the
-            // transport calls the connection dead — so this waits for the report instead of
-            // sampling it: asserting on the list the moment the 200,000th packet was handed
-            // over raced its own tail and came out empty about once in ten runs.
             Assert.True(WaitUntil(() => { lock (reportGate) return reports.Count > 0; }, 15_000),
                 "the FIN never arrived as a report after the whole burst was delivered");
             lock (reportGate)
@@ -145,9 +132,6 @@ namespace DuneTransport.Tests
             }
         }
 
-        // ------------------------------------------------------------------
-        // Sending: a pump driven by the send completion.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void IssuingTheNextSendFromTheSendCompletion_KeepsTheStackFlat()
@@ -180,9 +164,6 @@ namespace DuneTransport.Tests
                     if (sender.TryReserveSendPacket(out var segment))
                     {
                         Interlocked.Increment(ref sent);
-                        // One send in flight, issued from the previous one's completion — the
-                        // documented way to keep a connection busy, and the shape that nested
-                        // a frame per send.
                         sender.SendAsync(segment, Payload);
                     }
                 }
@@ -192,10 +173,6 @@ namespace DuneTransport.Tests
                 }
             };
 
-            // The first send is counted, so the pump tops up to exactly BurstFrames in
-            // total: the handler stops arming once the count reaches it. Getting this
-            // arithmetic wrong does not fail fast, it waits the whole budget for a send
-            // that was never asked for.
             Assert.True(sender.TryReserveSendPacket(out var first));
             Interlocked.Increment(ref sent);
             Assert.Equal(TransportError.None, sender.SendAsync(first, Payload));
@@ -207,9 +184,6 @@ namespace DuneTransport.Tests
             Assert.True(Interlocked.Read(ref sent) == BurstFrames,
                 $"the pump stopped at {Interlocked.Read(ref sent)} of {BurstFrames} sends");
 
-            // The pump is done when the last frame was ISSUED; the drain still has to read
-            // it off the kernel. Asserting a byte total without waiting for that raced the
-            // last few frames out of the socket and read as a lost frame.
             long needed = BurstFrames * (long)WireBytes;
             Assert.True(WaitUntil(() => Interlocked.Read(ref receivedBytes) >= needed, 30_000),
                 $"the drain stopped at {Interlocked.Read(ref receivedBytes)} of {needed} bytes");
@@ -225,9 +199,6 @@ namespace DuneTransport.Tests
             drain.Join(TimeSpan.FromSeconds(10));
         }
 
-        // ------------------------------------------------------------------
-        // The other half of the contract: a refusal still answers its own call.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void ARearmFromTheCallback_StillAnswersItsOwnCallWhenThePoolIsDrained()
@@ -237,14 +208,14 @@ namespace DuneTransport.Tests
                 new TransportOptions { SegmentSize = 64, SegmentCount = 4 });
 
             var held = new List<Segment>();
-            int rearmAnswer = (int)TransportError.None;   // Volatile needs an int-sized field
+            int rearmAnswer = (int)TransportError.None;
             var events = new List<TransportError>();
             var gate = new object();
 
             reader.OnPacketReceived += (_, segment) =>
             {
-                lock (held) held.Add(segment);                       // every slot this transport has
-                var answer = reader.ReceiveAsync();                  // ... and now ask for the next
+                lock (held) held.Add(segment);
+                var answer = reader.ReceiveAsync();
                 if (answer != TransportError.None) Volatile.Write(ref rearmAnswer, (int)answer);
             };
             reader.OnPacketReceiveFailed += (_, error) =>
@@ -264,12 +235,8 @@ namespace DuneTransport.Tests
                 Thread.Sleep(2);
             }
 
-            // The refusal comes back from the call that asked, exactly as it did before the
-            // transport started carrying re-arms across deliveries.
             Assert.Equal(TransportError.PoolExhausted, (TransportError)Volatile.Read(ref rearmAnswer));
 
-            // And it does not ALSO arrive as an event: a caller that was answered
-            // synchronously must not be told about the same refusal a second time.
             lock (gate)
                 Assert.DoesNotContain(TransportError.PoolExhausted, events);
 
@@ -279,9 +246,6 @@ namespace DuneTransport.Tests
             writer.Shutdown(SocketShutdown.Send);
         }
 
-        // ------------------------------------------------------------------
-        // Closing from inside the callback, with a re-arm still parked there.
-        // ------------------------------------------------------------------
 
         [Fact]
         public void ClosingTheSocketFromTheDeliveryCallback_DoesNotWaitForItsOwnRearm()
@@ -298,15 +262,8 @@ namespace DuneTransport.Tests
             {
                 Volatile.Write(ref delivered, 1);
                 segment.Release();
-                reader.ReceiveAsync();          // parks its claim in this callback
+                reader.ReceiveAsync();
 
-                // And now the handler closes the connection it is reporting on — what an
-                // application does with a packet that says "go away", which is the whole
-                // reason DunePresentation calls a disconnect from a receive handler. The
-                // re-arm above still holds the receive slot and its read has not been
-                // issued: this is the one moment in the library where a claimed slot is
-                // held by application code, so a close that held for a claimed slot would
-                // be holding for this line, on this thread, forever.
                 reader.CloseSocket();
                 Volatile.Write(ref closedAt, 1);
             };
@@ -317,8 +274,6 @@ namespace DuneTransport.Tests
             var frame = new byte[WireBytes];
             BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(0, 2), Payload);
 
-            // The body runs on its own background thread so that a close which does spin
-            // fails this test with a name instead of hanging the whole suite.
             var scenario = new Thread(() =>
             {
                 writer.Send(frame, SocketFlags.None);
@@ -333,8 +288,6 @@ namespace DuneTransport.Tests
             Assert.Equal(1, Volatile.Read(ref delivered));
             Assert.Equal(1, Volatile.Read(ref closedAt));
 
-            // The parked re-arm is dropped instead of issued, and the application is told
-            // once: the read it asked for met the socket that was closed under it.
             Assert.True(WaitUntil(() => { lock (gate) return reports.Count > 0; }, 15_000),
                 "the parked re-arm met the closed socket and reported nothing");
             lock (gate)
@@ -369,17 +322,13 @@ namespace DuneTransport.Tests
 
             sender.OnPacketSent += _ =>
             {
-                // Only the first completion pumps: the point is the frame that is claimed
-                // and then never issued, not the throughput.
                 if (Interlocked.Increment(ref completions) > 1) return;
 
                 if (sender.TryReserveSendPacket(out var next))
                 {
-                    sender.SendAsync(next, Payload);   // parks its claim in this callback
+                    sender.SendAsync(next, Payload);
                 }
 
-                // The same moment as the receive test: the next frame's claim is held by
-                // this callback, and this callback closes the socket.
                 sender.CloseSocket();
                 Volatile.Write(ref closedAt, 1);
             };
@@ -395,11 +344,6 @@ namespace DuneTransport.Tests
             Assert.True(sender.TryReserveSendPacket(out var first));
             int firstAnswer = (int)TransportError.None;
 
-            // The first send goes out from the scenario's own background thread, so the
-            // completion that usually arrives inline runs its handler — and the close
-            // inside it — there too. Were a close ever to hold for the claim its own
-            // callback made, that thread is the one that hangs, and it is a background
-            // thread: the test fails with a name instead of hanging the suite without one.
             var scenario = new Thread(() =>
             {
                 Volatile.Write(ref firstAnswer, (int)sender.SendAsync(first, Payload));
@@ -415,10 +359,6 @@ namespace DuneTransport.Tests
             Assert.Equal(1, Volatile.Read(ref completions));
             Assert.Equal(1, Volatile.Read(ref closedAt));
 
-            // The frame the completion had already asked for cannot go anywhere: the
-            // connection was closed under it. It comes back as a failure with its segment,
-            // which is how every send that was already answered gets told it failed — the
-            // alternative is a segment that leaves the pool and is never seen again.
             Assert.True(WaitUntil(() => { lock (gate) return failures.Count > 0; }, 15_000),
                 "the parked send was dropped without a report");
             lock (gate)
@@ -430,10 +370,6 @@ namespace DuneTransport.Tests
                 stranded.Clear();
             }
 
-            // No Shutdown here: closing the sender's socket is what this test does, and
-            // that is precisely what ends the drain (the peer reads the FIN). Asking the
-            // closed socket to shut down afterwards is the test tripping over its own
-            // teardown, not a fact about the transport.
             drain.Join(TimeSpan.FromSeconds(10));
             sender.Dispose();
             peerSocket.Dispose();
@@ -456,9 +392,6 @@ namespace DuneTransport.Tests
                 segment.Release();
                 reader.ReceiveAsync();
 
-                // Tearing the transport down from the callback that re-armed inside it:
-                // Dispose must not hold for the parked claim, and the read that claim
-                // stands for has to be dropped rather than issued on the way out.
                 reader.Dispose();
                 Volatile.Write(ref done, 1);
             };
@@ -518,10 +451,6 @@ namespace DuneTransport.Tests
                 if (Interlocked.Increment(ref completions) > 1) return;
                 if (sender.TryReserveSendPacket(out var next)) sender.SendAsync(next, Payload);
 
-                // A disconnect in progress marks the transport dead and leaves the live
-                // socket to its owner. The frame parked in this callback is refused by that
-                // mark, and it is refused with its segment: an accepted send that never
-                // goes out still owes its caller the buffer back.
                 sender.MarkDisconnected();
                 Volatile.Write(ref done, 1);
             };
@@ -623,9 +552,6 @@ namespace DuneTransport.Tests
                 Assert.Equal(TransportError.ObjectDisposed, failures[0]);
                 Assert.Single(stranded);
 
-                // Dispose already swept this slot, so this release is the second one —
-                // release is idempotent by design, which is what lets a completion and a
-                // teardown both hand the same segment back without coordinating.
                 stranded[0].Release();
                 stranded.Clear();
             }
@@ -635,7 +561,6 @@ namespace DuneTransport.Tests
             peerSocket.Dispose();
         }
 
-        // ------------------------------------------------------------------
 
         /// <summary>
         /// Waits for a condition another thread is expected to make true, and decides
@@ -655,7 +580,6 @@ namespace DuneTransport.Tests
             return true;
         }
 
-        // ------------------------------------------------------------------
 
         private static (Socket, Socket) Pair()
         {

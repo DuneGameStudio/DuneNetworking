@@ -50,7 +50,6 @@ namespace DunePresentation.Tests
                 var encrypted = new byte[5];
                 enc.Encrypt(src, encrypted);
 
-                // Data should be transformed
                 Assert.NotEqual(src[0], encrypted[0]);
 
                 var decrypted = new byte[5];

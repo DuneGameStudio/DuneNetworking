@@ -51,8 +51,6 @@ namespace DunePresentation.Packet
             if (handlerFactory == null)
                 throw new ArgumentNullException(nameof(handlerFactory));
 
-            // Invoke the handler factory with the provided service provider and
-            // capture the resulting handler closure.
             Action<T> handler = handlerFactory(serviceProvider);
 
             if (!_entries.TryAdd(packetId, new Entry(
