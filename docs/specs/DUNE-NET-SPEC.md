@@ -1,9 +1,9 @@
 # `DuneNetworking` — Architectural & Functional Specification
 
 **Document ID:** `DUNE-NET-SPEC`  
-**Version:** `2.1` (Lock-Free `SocketGate` + Zero-Copy `FrameLease` Architecture)  
+**Version:** `1.0.0` (Lock-Free `SocketGate` + Zero-Copy `FrameLease` Architecture)  
 **Target Framework:** `net11.0` (C# 15, 64-bit only, NativeAOT-compatible)  
-**Layer:** Layer 1 — Zero-Copy Length-Prefix Framing TCP Transport
+**Scope:** Standalone Zero-Copy Length-Prefix Framing TCP Transport
 
 ---
 
@@ -24,18 +24,18 @@
    - **Zero `try/catch` for internal state, concurrency, or control flow.** Every lifecycle race (`Socket` close vs I/O, slot recycling, timeout reaping, backpressure) is eliminated structurally via atomic ownership (`SocketGate`, `_activeIoOps`, generation checks, `Try*` returns). All hot-path and teardown code in `DuneNetworking` contains **0 `try/catch` blocks**.
    - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`) and `Socket.Shutdown(SocketShutdown.Send)` (graceful flush close in `SocketGate` before `Dispose()`, required on Linux because `Socket.Dispose()` with a parked `ReceiveAsync` forces `SO_LINGER(1,0)` RST) isolate a single-call `catch (SocketException)`.
    - **Startup errors fail fast:** Invalid options or `Bind`/`Listen` errors (`SocketException`) propagate directly to the caller while cleaning up any local unbound `Socket` deterministically (`using`/ownership transfer, no `catch`).
-   - **`ITransportCallbacks` contract:** Layer 1 invokes transport callbacks without `try/catch`; callbacks are internal/framework-level (Layer 2 handles user code off I/O threads via `IPacketDispatcher<TApp>`).
+   - **`ITransportCallbacks` contract:** `DuneNetworking` invokes transport callbacks without `try/catch`; implementations must not throw and should hand `FrameLease` off to their own execution model if running untrusted application logic.
 
-### 1.2 Strict Layer 1 / Layer 2 Boundary
+### 1.2 Scope Boundary (Bring Your Own Execution Model & Protocol)
 
-| Owned by `DuneNetworking` (Layer 1) | Owned by `DuneNetworkingInfrastructure` (Layer 2) |
+| Owned by `DuneNetworking` | Out of Scope (Owned by Your Application / Runtime) |
 | :--- | :--- |
-| TCP listen/accept & async client dial | `IPacket` / `ICorrelatedPacket` contracts & `PacketId` (`ushort`) |
-| Dual POH `PinnedSlabPool` (`_recvPool`, `_sendPool`), `ReceiveSlabBuffer`, `OutboundBipBuffer` | `PacketReader` / `PacketWriter` field serialization |
-| `{1, 2, 4}`-byte LE plaintext length-prefix framing & ref-counted `FrameLease` | O(1) `PacketRegistry` jump-table & `IPacketDispatcher<TApp>` off-I/O-thread execution |
-| Lock-free `SocketGate`, ABA-safe `ConnectionHandle`, & `Slot.Tag` | In-place payload encryption (`IPacketCipher` / `AesGcmPacketCipher`) & handshake upgrade |
-| `Disconnect` (abortive), `DisconnectAfterFlush` (graceful drain), & cold-path TCP backpressure | Typed `DunePeer<TApp>`, `SessionManager<TApp>` rooms & broadcast |
-| Shared `TimeoutReaper` (Slowloris, inbound idle, flush-close) | Bidirectional `RequestCorrelator` & `DuneClient` auto-reconnect |
+| TCP listen/accept & async client dial | Packet types, IDs, and message schemas |
+| Dual POH `PinnedSlabPool` (`_recvPool`, `_sendPool`), `ReceiveSlabBuffer`, `OutboundBipBuffer` | Field serialization format |
+| `{1, 2, 4}`-byte LE plaintext length-prefix framing & ref-counted `FrameLease` | Threading model, worker pools, dispatchers, or game-loop queues |
+| Lock-free `SocketGate`, ABA-safe `ConnectionHandle`, & `Slot.Tag` | Payload encryption, authentication, and handshakes |
+| `Disconnect` (abortive), `DisconnectAfterFlush` (graceful drain), & cold-path TCP backpressure | Groups/rooms, broadcast policies, and request/response correlation |
+| Shared `TimeoutReaper` (Slowloris, inbound idle, flush-close) | Automatic reconnection policies and application heartbeats |
 
 ---
 
@@ -155,11 +155,11 @@ public enum DisconnectReason : byte
     RemoteClosed     = 1, // Peer sent TCP FIN (0-byte read)
     LocalDisconnect  = 2, // Application called Disconnect or DisconnectAfterFlush
     TransportError   = 3, // OS SocketError on ReceiveAsync or SendAsync (or 0-byte SendAsync)
-    ProtocolError    = 4, // Frame length == 0, length > MaxPayloadLength, truncated frame at EOF, or Layer 2 protocol violation
+    ProtocolError    = 4, // Frame length == 0, length > MaxPayloadLength, truncated frame at EOF, or application protocol violation
     PartialFrameTimeout = 5, // Slowloris defense triggered by TimeoutReaper
     IdleTimeout      = 6, // Inbound idle deadline exceeded
     FlushTimeout     = 7, // DisconnectAfterFlush failed to drain before FlushCloseTimeout
-    SendBackpressure = 8, // Slow peer exceeded consecutive outbound BufferFull threshold (Layer 2)
+    SendBackpressure = 8, // Reserved for application-level slow-peer backpressure disconnects
     HostShutdown     = 9, // NetworkHost.DisposeAsync / ShutdownAsync aborted remaining connections
 }
 
@@ -179,7 +179,7 @@ public readonly record struct ConnectResult(
 namespace DuneNetworking;
 
 /// <summary>
-/// Zero-copy outbound frame serializer. Implemented by stack-only ref structs in Layer 2.
+/// Zero-copy outbound frame serializer. Compatible with stack-only ref structs.
 /// Executes inside ConnectionSlot._sendLock: MUST perform pure in-memory serialization/encryption
 /// only (no blocking I/O, no awaits, and no re-entrant calls to TrySend/Disconnect on the same slot).
 /// </summary>

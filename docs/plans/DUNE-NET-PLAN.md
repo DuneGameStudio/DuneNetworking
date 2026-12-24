@@ -1,7 +1,7 @@
 # `DuneNetworking` — Modular Implementation & Verification Plan
 
 **Document ID:** `DUNE-NET-PLAN`  
-**Version:** `2.1`  
+**Version:** `1.0.0`  
 **Companion Spec:** [DUNE-NET-SPEC.md](../specs/DUNE-NET-SPEC.md)  
 **Target Solution:** [DuneNetworking.sln](../../DuneNetworking.sln)  
 **Prerequisite SDK:** `.NET 11` SDK (`net11.0`, C# 15) installed on build machine
