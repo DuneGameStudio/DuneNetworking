@@ -1,0 +1,185 @@
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using DuneNetworking.Connections;
+
+namespace DuneNetworking.Tests.Connections;
+
+public sealed class BackpressurePauseResumeTests
+{
+    private sealed class CapturingCallbacks(Action<ConnectionContext, FrameLease> onFrame, Action<DisconnectReason> onDisconnected)
+        : ITransportCallbacks
+    {
+        public void OnConnected(ConnectionContext ctx) { }
+        public void OnFrame(ConnectionContext ctx, FrameLease lease) => onFrame(ctx, lease);
+        public void OnDisconnected(ConnectionContext ctx, DisconnectReason reason) => onDisconnected(reason);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ReceiveBackpressure_PausesAtSlabCap_AndResumesWhenLeasesDisposed(int maxInFlightSlabs)
+    {
+        const int TotalFrames = 64;
+        const int PayloadSize = 1_000;
+
+        var options = new NetworkHostOptions
+        {
+            MaxConnections = 2,
+            PreAllocatedConnections = 1,
+            ReceiveBufferBytes = 4_096,
+            SendBufferBytes = 4_096,
+            MaxPayloadLength = 1_024,
+            MinReceiveTailBytes = 512,
+            MaxInFlightReceiveSlabs = maxInFlightSlabs,
+        }.ValidateAndNormalize();
+
+        var heldLeases = new ConcurrentQueue<FrameLease>();
+        var pausedHit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int receivedCount = 0;
+
+        ConnectionTable? table = null;
+        var callbacks = new CapturingCallbacks(
+            (_, lease) =>
+            {
+                heldLeases.Enqueue(lease);
+                int count = Interlocked.Increment(ref receivedCount);
+                if (count >= TotalFrames)
+                {
+                    allReceived.TrySetResult();
+                }
+            },
+            reason => disconnected.TrySetResult(reason));
+
+        table = new ConnectionTable(options, callbacks);
+        (Socket serverSock, Socket clientSock) = ConnectionLifecycleTests.CreateLoopbackPair();
+
+        using (clientSock)
+        {
+            Assert.True(table.TryActivate(serverSock, null, out ConnectionHandle handle));
+            ConnectionSlot slot = table.GetSlot(handle.SlotIndex);
+
+            // Push frames continuously from a background task while server holds all FrameLeases.
+            Task sender = Task.Run(async () =>
+            {
+                byte[] frame = new byte[2 + PayloadSize];
+                frame[0] = (byte)(PayloadSize & 0xFF);
+                frame[1] = (byte)(PayloadSize >> 8);
+                for (int i = 0; i < TotalFrames; i++)
+                {
+                    Array.Fill(frame, (byte)(i + 1), 2, PayloadSize);
+                    await clientSock.SendAsync(frame, SocketFlags.None, TestContext.Current.CancellationToken);
+                }
+            }, TestContext.Current.CancellationToken);
+
+            // Wait until the slot enters ReceivePaused (proving backpressure activated).
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!slot.IsReceivePaused && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(5, TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(slot.IsReceivePaused, "Expected receive loop to pause at MaxInFlightReceiveSlabs.");
+            pausedHit.TrySetResult();
+
+            // Drain held leases gradually and verify every frame arrives intact in order.
+            int verified = 0;
+            while (verified < TotalFrames)
+            {
+                if (heldLeases.TryDequeue(out FrameLease lease))
+                {
+                    byte expectedByte = (byte)(verified + 1);
+                    Assert.Equal(PayloadSize, lease.Length);
+                    Assert.Equal(expectedByte, lease.Payload[0]);
+                    Assert.Equal(expectedByte, lease.Payload[PayloadSize - 1]);
+                    lease.Dispose();
+                    verified++;
+                }
+                else
+                {
+                    await Task.Delay(2, TestContext.Current.CancellationToken);
+                }
+            }
+
+            await sender;
+            await allReceived.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            table.Disconnect(handle, DisconnectReason.LocalDisconnect);
+        }
+
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        table.MarkShuttingDown();
+        await table.WaitForAllSlotsDrainedAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, table.ActiveConnectionCount);
+        Assert.Equal(table.RecvPool.AllocatedCount, table.RecvPool.FreeCount);
+        Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
+        table.DisposeSlotPrimitives();
+    }
+
+    [Fact]
+    public async Task DisconnectWhileReceivePaused_ReleasesCleanlyWithZeroLeaks()
+    {
+        var options = new NetworkHostOptions
+        {
+            MaxConnections = 2,
+            PreAllocatedConnections = 1,
+            ReceiveBufferBytes = 4_096,
+            SendBufferBytes = 4_096,
+            MaxPayloadLength = 1_024,
+            MinReceiveTailBytes = 512,
+            MaxInFlightReceiveSlabs = 1,
+        }.ValidateAndNormalize();
+
+        var held = new ConcurrentQueue<FrameLease>();
+        var disconnected = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var callbacks = new CapturingCallbacks(
+            (_, lease) => held.Enqueue(lease),
+            reason => disconnected.TrySetResult(reason));
+
+        var table = new ConnectionTable(options, callbacks);
+        (Socket serverSock, Socket clientSock) = ConnectionLifecycleTests.CreateLoopbackPair();
+
+        using (clientSock)
+        {
+            Assert.True(table.TryActivate(serverSock, null, out ConnectionHandle handle));
+            ConnectionSlot slot = table.GetSlot(handle.SlotIndex);
+
+            byte[] frame = new byte[2 + 1_000];
+            frame[0] = 0xE8;
+            frame[1] = 0x03;
+            for (int i = 0; i < 6; i++)
+            {
+                await clientSock.SendAsync(frame, SocketFlags.None, TestContext.Current.CancellationToken);
+            }
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!slot.IsReceivePaused && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(5, TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(slot.IsReceivePaused);
+
+            // Disconnect WHILE paused — must complete OnDisconnected immediately even before user disposes leases!
+            Assert.True(table.Disconnect(handle, DisconnectReason.LocalDisconnect));
+            DisconnectReason reason = await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(DisconnectReason.LocalDisconnect, reason);
+        }
+
+        // Now dispose user's held leases after disconnect -> all slabs must return cleanly.
+        while (held.TryDequeue(out FrameLease lease))
+        {
+            lease.Dispose();
+        }
+
+        table.MarkShuttingDown();
+        await table.WaitForAllSlotsDrainedAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, table.ActiveConnectionCount);
+        Assert.Equal(table.RecvPool.AllocatedCount, table.RecvPool.FreeCount);
+        Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
+        table.DisposeSlotPrimitives();
+    }
+}

@@ -22,7 +22,7 @@
    - **Full-duplex I/O:** Receive and send syscalls never share a lock (`SocketGate` is lock-free atomic).
 5. **The Dune Exception Standard:**
    - **Zero `try/catch` for internal state, concurrency, or control flow.** Every lifecycle race (`Socket` close vs I/O, slot recycling, timeout reaping, backpressure) is eliminated structurally via atomic ownership (`SocketGate`, `_activeIoOps`, generation checks, `Try*` returns). All hot-path and teardown code in `DuneNetworking` contains **0 `try/catch` blocks**.
-   - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`) isolates a single-call `catch (SocketException)` → `ConnectResult(Invalid, ex.SocketError)`.
+   - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`) and `Socket.Shutdown(SocketShutdown.Send)` (graceful flush close in `SocketGate` before `Dispose()`, required on Linux because `Socket.Dispose()` with a parked `ReceiveAsync` forces `SO_LINGER(1,0)` RST) isolate a single-call `catch (SocketException)`.
    - **Startup errors fail fast:** Invalid options or `Bind`/`Listen` errors (`SocketException`) propagate directly to the caller while cleaning up any local unbound `Socket` deterministically (`using`/ownership transfer, no `catch`).
    - **`ITransportCallbacks` contract:** Layer 1 invokes transport callbacks without `try/catch`; callbacks are internal/framework-level (Layer 2 handles user code off I/O threads via `IPacketDispatcher<TApp>`).
 
@@ -189,7 +189,7 @@ public interface IFrameWriter
     /// Writes payload bytes directly into the pinned send buffer slice (length == maxPayloadLength).
     /// Returns actual bytes written in [1 .. maxPayloadLength], or <= 0 to abort and roll back.
     /// </summary>
-    int Write(Span<byte> destination);
+    int Write(scoped Span<byte> destination);
 }
 
 /// <summary>
@@ -466,7 +466,7 @@ stateDiagram-v2
   - On `_sendSaea.SocketError != SocketError.Success || _sendSaea.BytesTransferred <= 0`: initiate abort with `DisconnectReason.TransportError`, clear `_sendInFlight = false` under `_sendLock`, exit via `ReleaseIoOp()`.
   - Otherwise, under `_sendLock`: `_sendBuffer.CompleteSend(_sendSaea.BytesTransferred)`.
     - If more bytes remain (and `_closeMode != CloseMode.Aborted`): acquire next coalesced chunk and continue loop (up to `inlineBudget`, else queue `_sendContinuation`).
-    - If buffer is now empty: set `_sendInFlight = false`. If `_closeMode == CloseMode.Flushing`: transition `_closeMode = CloseMode.Aborted`, release `_sendLock`, call `_socketGate.RequestClose()` (direct `_socket.Dispose()` delivers all kernel-buffered bytes + clean TCP FIN and wakes any parked `ReceiveAsync` with `OperationAborted`!), and exit via `ReleaseIoOp()`.
+    - If buffer is now empty: set `_sendInFlight = false`. If `_closeMode == CloseMode.Flushing`: transition `_closeMode = CloseMode.Aborted`, release `_sendLock`, call `_socketGate.RequestClose(graceful: true)` (`Shutdown(Send)` + `_socket.Dispose()`, delivering all kernel-buffered bytes + clean TCP FIN even when `ReceiveAsync` is parked on Linux, then waking parked `ReceiveAsync` with `OperationAborted`), and exit via `ReleaseIoOp()`.
 - **Graceful `DisconnectAfterFlush` vs Immediate `Disconnect`:**
   - `Disconnect(handle, reason)`: under `_sendLock`, verify `_generation == handle.Generation`. If `_closeMode == CloseMode.Aborted || _closeMode == CloseMode.Closed`, return `false`.
     - Record `_disconnectReason`: if transitioning `Open → Aborted`, set first non-`None` reason; if transitioning **`Flushing → Aborted`** due to `FlushTimeout`, `TransportError`, or `HostShutdown`, **overwrite** `_disconnectReason` with the abort reason!

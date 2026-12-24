@@ -81,3 +81,7 @@ CLAUDE.md
 graphify-out/
 .gitattributes
 .graphifyignore
+
+# BenchmarkDotNet
+BenchmarkDotNet.Artifacts/
+.bdn/
