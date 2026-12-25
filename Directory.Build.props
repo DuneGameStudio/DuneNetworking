@@ -2,6 +2,9 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <Version>1.0.0</Version>
+    <Authors>Abdulrahman Hashem</Authors>
+    <Company>Dune Game Studio</Company>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
