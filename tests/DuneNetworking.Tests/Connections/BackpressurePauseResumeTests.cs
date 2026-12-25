@@ -182,4 +182,66 @@ public sealed class BackpressurePauseResumeTests
         Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
         table.DisposeSlotPrimitives();
     }
+
+    [Fact]
+    public async Task Disconnect_Racing_ReceivePause_Across50Iterations_NeverDeadlocksOrLeaks()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var options = new NetworkHostOptions
+        {
+            MaxConnections = 2,
+            PreAllocatedConnections = 1,
+            ReceiveBufferBytes = 4_096,
+            SendBufferBytes = 4_096,
+            MaxPayloadLength = 1_024,
+            MinReceiveTailBytes = 512,
+            MaxInFlightReceiveSlabs = 1,
+        }.ValidateAndNormalize();
+
+        byte[] burst = new byte[6 * (2 + 1_000)];
+        for (int i = 0; i < 6; i++)
+        {
+            burst[i * 1_002] = 0xE8;
+            burst[(i * 1_002) + 1] = 0x03;
+        }
+
+        for (int iter = 0; iter < 50; iter++)
+        {
+            var held = new ConcurrentQueue<FrameLease>();
+            var disconnected = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var table = new ConnectionTable(options, new CapturingCallbacks((_, l) => held.Enqueue(l), r => disconnected.TrySetResult(r)));
+            (Socket serverSock, Socket clientSock) = ConnectionLifecycleTests.CreateLoopbackPair();
+
+            using (clientSock)
+            {
+                Assert.True(table.TryActivate(serverSock, null, out ConnectionHandle handle));
+                Task sendTask = Task.Run(async () =>
+                {
+                    try { await clientSock.SendAsync(burst, SocketFlags.None, ct); } catch (SocketException) { }
+                }, CancellationToken.None);
+
+                // Race Disconnect directly against the receive loop transitioning into pause.
+                if ((iter & 1) == 0)
+                {
+                    Thread.SpinWait((iter % 8) * 100);
+                }
+
+                table.Disconnect(handle, DisconnectReason.LocalDisconnect);
+                await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await sendTask;
+            }
+
+            while (held.TryDequeue(out FrameLease lease))
+            {
+                lease.Dispose();
+            }
+
+            table.MarkShuttingDown();
+            await table.WaitForAllSlotsDrainedAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(0, table.ActiveConnectionCount);
+            Assert.Equal(table.RecvPool.AllocatedCount, table.RecvPool.FreeCount);
+            Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
+            table.DisposeSlotPrimitives();
+        }
+    }
 }

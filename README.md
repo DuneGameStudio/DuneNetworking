@@ -37,7 +37,7 @@ It intentionally imposes **no threading model, no packet format, no serializatio
 
 ```bash
 dotnet build DuneNetworking.sln -c Release
-dotnet test DuneNetworking.sln -c Release
+dotnet test -c Release
 ```
 
 To reference it directly in your project:

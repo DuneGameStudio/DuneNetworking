@@ -21,7 +21,7 @@
    - **Inbound (`0` copies, safe cross-thread handoff):** `LengthPrefixFramer` slices complete frames directly out of the pinned `PooledSlab` and delivers a ref-counted mutable `FrameLease` (`16 B` struct). Consumers may process frames inline or hand `FrameLease` to another execution thread with **0 payload copies**; `ReceiveLoop` writes strictly ahead into unused slab space or rotates to a fresh slab on demand.
    - **Full-duplex I/O:** Receive and send syscalls never share a lock (`SocketGate` is lock-free atomic).
 5. **The Dune Exception Standard:**
-   - **Zero `try/catch` for internal state, concurrency, or control flow.** Every lifecycle race (`Socket` close vs I/O, slot recycling, timeout reaping, backpressure) is eliminated structurally via atomic ownership (`SocketGate`, `_activeIoOps`, generation checks, `Try*` returns). All hot-path and teardown code in `DuneNetworking` contains **0 `try/catch` blocks**.
+   - **Zero `try/catch` for internal state, concurrency, or control flow.** Every lifecycle race (`Socket` close vs I/O, slot recycling, timeout reaping, backpressure) is eliminated structurally via atomic ownership (`SocketGate`, `_activeIoOps`, generation checks, `Try*` returns). Isolated cold-path BCL boundary `catch` blocks are restricted strictly to non-`Try*` BCL APIs (`GC.AllocateUninitializedArray`, `Dns.GetHostAddressesAsync`, and synchronous `Socket` boundary calls).
    - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`), `Socket.Shutdown(SocketShutdown.Send)` (graceful flush close in `SocketGate` before `Dispose()`, required on Linux because `Socket.Dispose()` with a parked `ReceiveAsync` forces `SO_LINGER(1,0)` RST), and cold-path `PinnedSlabPool.TryAllocateNextSuperBlockLocked` (`catch (OutOfMemoryException)` around `GC.AllocateUninitializedArray` so pool exhaustion rejects/pauses cleanly instead of crashing the host) isolate a single-call `catch`.
    - **Startup errors fail fast:** Invalid options or `Bind`/`Listen` errors (`SocketException`) propagate directly to the caller while cleaning up any local unbound `Socket` deterministically (`using`/ownership transfer, no `catch`).
    - **`ITransportCallbacks` contract:** `DuneNetworking` invokes transport callbacks without `try/catch`; implementations must not throw and should hand `FrameLease` off to their own execution model if running untrusted application logic.
@@ -319,7 +319,7 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
     - `Release()` decrements `_refCount`:
       - If `remaining == 0`: captures `(ownerSlot, ownerGen)`, clears `_ownerSlot = null`, returns `this` to `_pool`, and calls `ownerSlot?.OnSlabFreed(ownerGen)`.
       - If `remaining == 1`: fast-path checks `ownerSlot != null && Volatile.Read(ref ownerSlot._isRecvPaused) != 0`; if paused (e.g., `MaxInFlightReceiveSlabs == 1`), calls `ownerSlot.TryResumeReceive(ownerGen)`.
-- **Thread-Safe O(1) Rent/Return:** Guarded by `System.Threading.Lock`, backed by an `int[]` free-index stack and a `DEBUG` double-return guard. `TryAllocateNextSuperBlockLocked()` wraps cold-path `GC.AllocateUninitializedArray` in an isolated `catch (OutOfMemoryException)` (rolling back `_freeTop` and `_allocatedCount` and returning `false`) so pool growth exhaustion rejects new connections or pauses receive rotation cleanly instead of crashing the process. Partial-rent failure in `TryActivate` rolls back cleanly (`_recvPool` slab released if `_sendPool` rent fails).
+- **Thread-Safe O(1) Rent/Return:** Guarded by `System.Threading.Lock`, backed by a `PooledSlab[]` free stack and a `DEBUG` double-return guard. `TryAllocateNextSuperBlockLocked()` wraps cold-path `GC.AllocateUninitializedArray` in an isolated `catch (OutOfMemoryException)` (rolling back `_freeTop` and `_allocatedCount` and returning `false`) so pool growth exhaustion rejects new connections or pauses receive rotation cleanly instead of crashing the process. Partial-rent failure in `TryActivate` rolls back cleanly (`_recvPool` slab released if `_sendPool` rent fails).
 
 #### 4.1.2 `ReceiveSlabBuffer` (Zero-Copy Rotating & Compacting Receiver)
 - **State:** `PooledSlab? _currentSlab`, `int _readOffset`, `int _writeOffset` (`0 <= _readOffset <= _writeOffset <= Capacity`). Mutated exclusively by the single active `RunReceiveLoop` of the owning `ConnectionSlot`.
@@ -387,12 +387,13 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
 - Reusable ~35-line internal struct used by `ConnectionSlot`, `TcpServerListener`, and `TcpClientDialer`.
 - **Single 32-bit atomic `int _state`:**
   - Bit 31 (`CloseRequestedBit = int.MinValue`): close requested — no new borrows allowed.
-  - Bits `0..30`: `ActiveBorrowers` — number of threads currently inside the synchronous `ReceiveAsync` / `SendAsync` / `AcceptAsync` / `ConnectAsync` entry frame.
+  - Bit 30 (`GracefulCloseBit = 1 << 30`): triggers `Socket.Shutdown(SocketShutdown.Send)` prior to `Dispose()` on graceful flush close.
+  - Bits `0..29` (`BorrowerMask = 0x3FFF_FFFF`): `ActiveBorrowers` — number of threads currently inside the synchronous `ReceiveAsync` / `SendAsync` / `AcceptAsync` / `ConnectAsync` entry frame.
 - **Operations:**
-  - `Reset(Socket socket)`: stores `_socket = socket; Volatile.Write(ref _state, 0);`.
+  - `Reset(Socket socket)`: stores `_resource = socket; Volatile.Write(ref _state, 0);`.
   - `TryBorrow(out Socket? socket)`: CAS loop `s → s + 1` while `(s & CloseRequestedBit) == 0`; returns `false` if closing. Receive and Send borrow concurrently with **zero locks**.
-  - `Return()`: `if (Interlocked.Decrement(ref _state) == CloseRequestedBit) DisposeSocket();`.
-  - `RequestClose()`: `int prev = Interlocked.Or(ref _state, CloseRequestedBit); if (prev == 0) DisposeSocket();` (idempotent; only the single thread flipping `CloseRequestedBit` when `prev == 0`, or the last borrower hitting `CloseRequestedBit` in `Return()`, calls `DisposeSocket()`).
+  - `Return()`: `int after = Interlocked.Decrement(ref _state); if ((after & CloseRequestedBit) != 0 && (after & BorrowerMask) == 0) DisposeResource((after & GracefulCloseBit) != 0);`.
+  - `RequestClose(bool graceful = false)`: sets `CloseRequestedBit` (and optional `GracefulCloseBit`); only the single thread flipping `CloseRequestedBit` when `(prev & BorrowerMask) == 0`, or the last borrower reaching `0` in `Return()`, calls `DisposeResource(...)`.
   - `DisposeSocket()`: claims `Socket? s = _socket; _socket = null; s?.Dispose();` (never throws; cancels parked kernel ops with `SocketError.OperationAborted`).
 - **Call-Frame Lifetime Guard:** Every caller of `TryBorrow()` holds an extra `+1` on its owner's op counter (`_activeIoOps` on `ConnectionSlot`, `_activeAcceptWorkers` on `TcpServerListener`) across `[TryBorrow .. Return]`, guaranteeing the owner cannot finalize/recycle even if an async I/O callback completes on another thread *before* `ReceiveAsync`/`SendAsync`/`AcceptAsync` returns `true`.
 
@@ -500,7 +501,7 @@ stateDiagram-v2
   - `NetworkHost.StartListener` creates the `Socket`, configures OS options (`ExclusiveAddressUse` on Windows; `SO_REUSEADDR` on Unix; `DualMode` on `IPv6Any`; plus **`NoDelay`, `ReceiveBufferSize`, `SendBufferSize` inherited by accepted sockets — 0 per-accept option syscalls and proper Linux TCP SYN-ACK window scaling!**), calls `Bind(bindEndPoint)` and `Listen(options.Backlog)` (default **`2,048`**), and **only then** constructs & registers `TcpServerListener` with `BoundEndPoint` already captured. If `Bind` or `Listen` throws, the local `Socket` is disposed via deterministic ownership cleanup (`0` `catch` blocks, `0` broken listeners registered).
 - **Parallel Iterative Accept Workers (`SocketGate`-Backed):**
   - Pre-allocates `_stopTcs` and `AcceptConcurrency` `SocketAsyncEventArgs` objects.
-  - Each worker uses `_listenGate.TryBorrow` + call-frame `+1` on `_activeAcceptWorkers` (0 `try/catch`, 0 `ObjectDisposedException`).
+  - Each worker uses `_listenGate.TryBorrow` + call-frame `+1` on `_activeAcceptWorkers` (with isolated BCL boundary guards around synchronous `AcceptAsync` throws).
   - When `ConnectionTable.TryActivate` returns `false` (at `MaxConnections` or shutting down), the accepted `Socket` is immediately disposed (`acceptedSocket.Dispose()`) without invoking `OnConnected`.
   - On transient `SocketError` while `Listening` (e.g., `TooManyOpenSockets` / `NoBufferSpaceAvailable`), backs off non-blockingly via a pre-allocated `Timer` (`10 ms → 1000 ms` exponential); on `Stopping`, exits cleanly and completes `_stopTcs` when `_activeAcceptWorkers == 0`.
 

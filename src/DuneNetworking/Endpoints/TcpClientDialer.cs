@@ -6,11 +6,15 @@ namespace DuneNetworking.Endpoints;
 
 internal sealed class TcpClientDialer : IDisposable
 {
+    private const long MaxTimerMilliseconds = uint.MaxValue - 1L;
+
     private readonly ResolvedNetworkHostOptions _options;
     private readonly ConnectionTable _table;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Lock _dialsLock = new();
     private readonly HashSet<DialAttempt> _activeDials = [];
+    private int _inFlightDnsDials;
+    private bool _shuttingDown;
     private TaskCompletionSource? _drainTcs;
 
     internal TcpClientDialer(ResolvedNetworkHostOptions options, ConnectionTable table)
@@ -32,7 +36,7 @@ internal sealed class TcpClientDialer : IDisposable
             throw new ArgumentOutOfRangeException(nameof(connectTimeout), connectTimeout, "connectTimeout cannot be negative.");
         }
 
-        if (_table.IsShuttingDown || _shutdownCts.IsCancellationRequested)
+        if (_table.IsShuttingDown)
         {
             return Task.FromResult(new ConnectResult(ConnectionHandle.Invalid, SocketError.OperationAborted));
         }
@@ -44,6 +48,16 @@ internal sealed class TcpClientDialer : IDisposable
 
         if (remoteEndPoint is DnsEndPoint dnsEndPoint)
         {
+            if (string.IsNullOrWhiteSpace(dnsEndPoint.Host))
+            {
+                throw new ArgumentException("DnsEndPoint.Host cannot be null or whitespace.", nameof(remoteEndPoint));
+            }
+
+            if (dnsEndPoint.Port is < 1 or > 65_535)
+            {
+                throw new ArgumentOutOfRangeException(nameof(remoteEndPoint), dnsEndPoint.Port, "Port must be between 1 and 65535.");
+            }
+
             if (IPAddress.TryParse(dnsEndPoint.Host, out IPAddress? parsedIp))
             {
                 return DialIpEndPointAsync(new IPEndPoint(parsedIp, dnsEndPoint.Port), connectTimeout, initialTag, cancellationToken);
@@ -57,18 +71,33 @@ internal sealed class TcpClientDialer : IDisposable
 
     internal Task CancelAllAndWaitAsync()
     {
-        _shutdownCts.Cancel();
-
+        Task waitTask;
+        bool shouldCancel = false;
         using (_dialsLock.EnterScope())
         {
-            if (_activeDials.Count == 0)
+            if (!_shuttingDown)
             {
-                return Task.CompletedTask;
+                _shuttingDown = true;
+                shouldCancel = true;
             }
 
-            _drainTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            return _drainTcs.Task;
+            if (_activeDials.Count == 0 && _inFlightDnsDials == 0)
+            {
+                waitTask = Task.CompletedTask;
+            }
+            else
+            {
+                _drainTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                waitTask = _drainTcs.Task;
+            }
         }
+
+        if (shouldCancel)
+        {
+            _shutdownCts.Cancel();
+        }
+
+        return waitTask;
     }
 
     public void Dispose()
@@ -82,14 +111,107 @@ internal sealed class TcpClientDialer : IDisposable
         object? initialTag,
         CancellationToken cancellationToken)
     {
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, cancellationToken);
-        (IPAddress[]? addresses, SocketError dnsError) = await TryResolveHostAsync(dnsEndPoint.Host, linkedCts.Token).ConfigureAwait(false);
+        if (!TryEnterDnsDial(out CancellationToken shutdownToken))
+        {
+            return new ConnectResult(ConnectionHandle.Invalid, SocketError.OperationAborted);
+        }
+
+        bool hasBoundedTimeout = connectTimeout > TimeSpan.Zero && connectTimeout.TotalMilliseconds < MaxTimerMilliseconds;
+        long overallDeadlineTicks = hasBoundedTimeout
+            ? Environment.TickCount64 + Math.Max(1L, (long)connectTimeout.TotalMilliseconds)
+            : 0L;
+
+        IPAddress[]? addresses;
+        SocketError dnsError;
+        bool dnsTimedOut = false;
+
+        try
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, cancellationToken);
+            if (hasBoundedTimeout)
+            {
+                linkedCts.CancelAfter((int)Math.Min(int.MaxValue, Math.Max(1L, (long)connectTimeout.TotalMilliseconds)));
+            }
+
+            (addresses, dnsError) = await TryResolveHostAsync(dnsEndPoint.Host, linkedCts.Token).ConfigureAwait(false);
+            if (addresses is null &&
+                dnsError == SocketError.OperationAborted &&
+                hasBoundedTimeout &&
+                !cancellationToken.IsCancellationRequested &&
+                !shutdownToken.IsCancellationRequested)
+            {
+                dnsTimedOut = true;
+            }
+        }
+        finally
+        {
+            ExitDnsDial();
+        }
+
+        if (dnsTimedOut)
+        {
+            return new ConnectResult(ConnectionHandle.Invalid, SocketError.TimedOut, TimedOut: true);
+        }
+
         if (addresses is null || addresses.Length == 0)
         {
             return new ConnectResult(ConnectionHandle.Invalid, dnsError);
         }
 
-        return await DialIpEndPointAsync(new IPEndPoint(addresses[0], dnsEndPoint.Port), connectTimeout, initialTag, cancellationToken).ConfigureAwait(false);
+        if (addresses.Length == 1)
+        {
+            TimeSpan singleTimeout = TimeSpan.Zero;
+            if (hasBoundedTimeout)
+            {
+                long rem = overallDeadlineTicks - Environment.TickCount64;
+                if (rem <= 0)
+                {
+                    return new ConnectResult(ConnectionHandle.Invalid, SocketError.TimedOut, TimedOut: true);
+                }
+
+                singleTimeout = TimeSpan.FromMilliseconds(rem);
+            }
+
+            return await DialIpEndPointAsync(new IPEndPoint(addresses[0], dnsEndPoint.Port), singleTimeout, initialTag, cancellationToken).ConfigureAwait(false);
+        }
+
+        var lastResult = new ConnectResult(ConnectionHandle.Invalid, SocketError.TimedOut, TimedOut: hasBoundedTimeout);
+
+        for (int i = 0; i < addresses.Length; i++)
+        {
+            if (cancellationToken.IsCancellationRequested || _table.IsShuttingDown)
+            {
+                return new ConnectResult(ConnectionHandle.Invalid, SocketError.OperationAborted);
+            }
+
+            TimeSpan attemptTimeout = TimeSpan.Zero;
+            if (hasBoundedTimeout)
+            {
+                long remainingMs = overallDeadlineTicks - Environment.TickCount64;
+                if (remainingMs <= 0)
+                {
+                    return new ConnectResult(ConnectionHandle.Invalid, SocketError.TimedOut, TimedOut: true);
+                }
+
+                long sliceMs = Math.Max(1L, remainingMs / (addresses.Length - i));
+                attemptTimeout = TimeSpan.FromMilliseconds(sliceMs);
+            }
+
+            ConnectResult attempt = await DialIpEndPointAsync(
+                new IPEndPoint(addresses[i], dnsEndPoint.Port),
+                attemptTimeout,
+                initialTag,
+                cancellationToken).ConfigureAwait(false);
+
+            if (attempt.IsSuccess || attempt.CapacityExceeded || cancellationToken.IsCancellationRequested || _table.IsShuttingDown)
+            {
+                return attempt;
+            }
+
+            lastResult = attempt;
+        }
+
+        return lastResult;
     }
 
     private Task<ConnectResult> DialIpEndPointAsync(
@@ -99,26 +221,69 @@ internal sealed class TcpClientDialer : IDisposable
         CancellationToken cancellationToken)
     {
         var attempt = new DialAttempt(this, target, connectTimeout, initialTag, cancellationToken);
-        if (!TryRegister(attempt))
+        if (!TryRegister(attempt, out CancellationToken shutdownToken))
         {
             attempt.Dispose();
             return Task.FromResult(new ConnectResult(ConnectionHandle.Invalid, SocketError.OperationAborted));
         }
 
-        attempt.Start();
+        try
+        {
+            attempt.Start(shutdownToken);
+        }
+        catch
+        {
+            attempt.Dispose();
+            Unregister(attempt);
+            throw;
+        }
+
         return attempt.Task;
     }
 
-    private bool TryRegister(DialAttempt attempt)
+    private bool TryEnterDnsDial(out CancellationToken shutdownToken)
     {
         using (_dialsLock.EnterScope())
         {
-            if (_shutdownCts.IsCancellationRequested || _table.IsShuttingDown)
+            if (_shuttingDown || _table.IsShuttingDown)
             {
+                shutdownToken = default;
+                return false;
+            }
+
+            _inFlightDnsDials++;
+            shutdownToken = _shutdownCts.Token;
+            return true;
+        }
+    }
+
+    private void ExitDnsDial()
+    {
+        TaskCompletionSource? drainToComplete = null;
+        using (_dialsLock.EnterScope())
+        {
+            _inFlightDnsDials--;
+            if (_activeDials.Count == 0 && _inFlightDnsDials == 0 && _drainTcs is not null)
+            {
+                drainToComplete = _drainTcs;
+            }
+        }
+
+        drainToComplete?.TrySetResult();
+    }
+
+    private bool TryRegister(DialAttempt attempt, out CancellationToken shutdownToken)
+    {
+        using (_dialsLock.EnterScope())
+        {
+            if (_shuttingDown || _table.IsShuttingDown)
+            {
+                shutdownToken = default;
                 return false;
             }
 
             _activeDials.Add(attempt);
+            shutdownToken = _shutdownCts.Token;
             return true;
         }
     }
@@ -129,7 +294,7 @@ internal sealed class TcpClientDialer : IDisposable
         using (_dialsLock.EnterScope())
         {
             _activeDials.Remove(attempt);
-            if (_activeDials.Count == 0 && _drainTcs is not null)
+            if (_activeDials.Count == 0 && _inFlightDnsDials == 0 && _drainTcs is not null)
             {
                 drainToComplete = _drainTcs;
             }
@@ -178,6 +343,7 @@ internal sealed class TcpClientDialer : IDisposable
         private CancellationTokenRegistration _shutdownReg;
         private CancellationTokenRegistration _callerReg;
         private int _winner;
+        private int _saeaRefs = 2; // 1 for Start() call frame + 1 for OnConnectSettled()
 
         internal DialAttempt(
             TcpClientDialer dialer,
@@ -192,29 +358,39 @@ internal sealed class TcpClientDialer : IDisposable
             _initialTag = initialTag;
             _callerToken = callerToken;
 
-            _socket = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            _socket = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            bool constructed = false;
+            try
             {
-                NoDelay = dialer._options.TcpNoDelay,
-            };
+                _socket.NoDelay = dialer._options.TcpNoDelay;
 
-            if (dialer._options.SocketReceiveBufferBytes > 0)
-            {
-                _socket.ReceiveBufferSize = dialer._options.SocketReceiveBufferBytes;
+                if (dialer._options.SocketReceiveBufferBytes > 0)
+                {
+                    _socket.ReceiveBufferSize = dialer._options.SocketReceiveBufferBytes;
+                }
+
+                if (dialer._options.SocketSendBufferBytes > 0)
+                {
+                    _socket.SendBufferSize = dialer._options.SocketSendBufferBytes;
+                }
+
+                _dialGate.Reset(_socket);
+
+                _saea = new SocketAsyncEventArgs
+                {
+                    RemoteEndPoint = _target,
+                    UserToken = this,
+                };
+                _saea.Completed += static (_, e) => ((DialAttempt)e.UserToken!).OnConnectSettled(e.SocketError);
+                constructed = true;
             }
-
-            if (dialer._options.SocketSendBufferBytes > 0)
+            finally
             {
-                _socket.SendBufferSize = dialer._options.SocketSendBufferBytes;
+                if (!constructed)
+                {
+                    _socket.Dispose();
+                }
             }
-
-            _dialGate.Reset(_socket);
-
-            _saea = new SocketAsyncEventArgs
-            {
-                RemoteEndPoint = _target,
-                UserToken = this,
-            };
-            _saea.Completed += static (_, e) => ((DialAttempt)e.UserToken!).OnConnectSettled(e.SocketError);
         }
 
         internal Task<ConnectResult> Task => _tcs.Task;
@@ -228,31 +404,51 @@ internal sealed class TcpClientDialer : IDisposable
             _saea.Dispose();
         }
 
-        internal void Start()
+        internal void Start(CancellationToken shutdownToken)
         {
-            _shutdownReg = _dialer._shutdownCts.Token.Register(static state => ((DialAttempt)state!).FailEarly(WinnerCancelled), this);
+            _shutdownReg = shutdownToken.Register(static state => ((DialAttempt)state!).FailEarly(WinnerCancelled), this);
             if (_callerToken.CanBeCanceled)
             {
                 _callerReg = _callerToken.Register(static state => ((DialAttempt)state!).FailEarly(WinnerCancelled), this);
             }
 
-            if (_connectTimeout > TimeSpan.Zero)
+            if (_connectTimeout > TimeSpan.Zero && _connectTimeout.TotalMilliseconds < MaxTimerMilliseconds)
             {
-                _timeoutTimer = new Timer(static state => ((DialAttempt)state!).FailEarly(WinnerTimedOut), this, _connectTimeout, Timeout.InfiniteTimeSpan);
+                long dueMs = Math.Max(1L, (long)_connectTimeout.TotalMilliseconds);
+                _timeoutTimer = new Timer(static state => ((DialAttempt)state!).FailEarly(WinnerTimedOut), this, dueMs, Timeout.Infinite);
             }
 
             if (!_dialGate.TryBorrow(out Socket? socket))
             {
+                ReleaseSaeaRef();
                 OnConnectSettled(SocketError.OperationAborted);
                 return;
             }
 
-            bool pending = socket!.ConnectAsync(_saea);
-            _dialGate.Return();
+            bool pending = false;
+            SocketError syncError = SocketError.Success;
+            // Cold-path BCL boundary: Socket.ConnectAsync can throw synchronously on unsupported/unroutable families.
+            try
+            {
+                pending = socket!.ConnectAsync(_saea);
+            }
+            catch (SocketException ex)
+            {
+                syncError = ex.SocketErrorCode;
+            }
+            catch (ObjectDisposedException)
+            {
+                syncError = SocketError.OperationAborted;
+            }
+            finally
+            {
+                _dialGate.Return();
+                ReleaseSaeaRef();
+            }
 
             if (!pending)
             {
-                OnConnectSettled(_saea.SocketError);
+                OnConnectSettled(syncError != SocketError.Success ? syncError : _saea.SocketError);
             }
         }
 
@@ -264,12 +460,20 @@ internal sealed class TcpClientDialer : IDisposable
             }
         }
 
+        private void ReleaseSaeaRef()
+        {
+            if (Interlocked.Decrement(ref _saeaRefs) == 0)
+            {
+                _saea.Dispose();
+            }
+        }
+
         private void OnConnectSettled(SocketError socketError)
         {
             _timeoutTimer?.Dispose();
             _shutdownReg.Unregister();
             _callerReg.Unregister();
-            _saea.Dispose();
+            ReleaseSaeaRef();
 
             ConnectResult result;
             if (socketError == SocketError.Success &&

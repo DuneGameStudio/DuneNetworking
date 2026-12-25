@@ -130,6 +130,7 @@ internal sealed class TimeoutReaper : IAsyncDisposable, IDisposable
             return 0L;
         }
 
-        return (long)(duration.TotalSeconds * Stopwatch.Frequency);
+        double ticks = duration.TotalSeconds * Stopwatch.Frequency;
+        return ticks >= long.MaxValue / 2.0 ? long.MaxValue / 2 : (long)ticks;
     }
 }

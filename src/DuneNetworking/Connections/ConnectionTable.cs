@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using DuneNetworking.Buffers;
 
@@ -47,7 +48,7 @@ internal sealed class ConnectionTable
 
     internal bool TryActivate(Socket socket, object? initialTag, out ConnectionHandle handle)
     {
-        if (IsShuttingDown)
+        if (IsShuttingDown || !TryGetRemoteEndPoint(socket, out EndPoint? remoteEndPoint))
         {
             handle = ConnectionHandle.Invalid;
             return false;
@@ -88,8 +89,28 @@ internal sealed class ConnectionTable
         }
 
         UpdateHighWater(slotIndex);
-        handle = slot.Activate(socket, recvSlab!, sendSlab!, initialTag);
+        handle = slot.Activate(socket, remoteEndPoint, recvSlab!, sendSlab!, initialTag);
         return true;
+    }
+
+    private static bool TryGetRemoteEndPoint(Socket socket, out EndPoint? remoteEndPoint)
+    {
+        // Cold-path BCL boundary: getpeername throws if peer sent immediate RST prior to activation.
+        try
+        {
+            remoteEndPoint = socket.RemoteEndPoint;
+            return true;
+        }
+        catch (SocketException)
+        {
+            remoteEndPoint = null;
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            remoteEndPoint = null;
+            return false;
+        }
     }
 
     internal SendStatus TrySend<TWriter>(ConnectionHandle handle, int maxPayloadLength, ref TWriter writer)

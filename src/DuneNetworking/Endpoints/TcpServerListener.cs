@@ -180,9 +180,24 @@ public sealed class TcpServerListener : IAsyncDisposable, IDisposable
                 return;
             }
 
-            bool pending = socket!.AcceptAsync(worker.Saea);
-            _listenGate.Return();
-            ReleaseAcceptWorker();
+            bool pending = false;
+            try
+            {
+                pending = socket!.AcceptAsync(worker.Saea);
+            }
+            catch (SocketException ex)
+            {
+                worker.Saea.SocketError = ex.SocketErrorCode;
+            }
+            catch (ObjectDisposedException)
+            {
+                worker.Saea.SocketError = SocketError.OperationAborted;
+            }
+            finally
+            {
+                _listenGate.Return();
+                ReleaseAcceptWorker();
+            }
 
             if (pending)
             {
@@ -223,6 +238,13 @@ public sealed class TcpServerListener : IAsyncDisposable, IDisposable
         {
             ReleaseAcceptWorker();
             return false;
+        }
+
+        // Per-client handshake aborts must retry immediately without parking the accept worker in backoff.
+        if (worker.Saea.SocketError is SocketError.ConnectionReset or SocketError.NetworkReset or SocketError.ConnectionAborted)
+        {
+            worker.BackoffMs = 10;
+            return true;
         }
 
         bool armed = false;

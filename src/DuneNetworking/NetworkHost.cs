@@ -16,7 +16,9 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
     private readonly TimeoutReaper _reaper;
     private readonly Lock _listenersLock = new();
     private readonly List<TcpServerListener> _listeners = [];
-    private Task? _shutdownTask;
+    private int _inFlightListenerStarts;
+    private TaskCompletionSource? _listenerStartsDrainedTcs;
+    private Task? _shutdownCoreTask;
 
     /// <summary>
     /// Initializes a new <see cref="NetworkHost"/> instance and pre-allocates connection slots and POH slab pools.
@@ -51,31 +53,53 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
     /// <returns>The running <see cref="TcpServerListener"/> exposing its bound endpoint.</returns>
     public TcpServerListener StartListener(IPEndPoint bindEndPoint, ListenerOptions? options = null)
     {
-        ObjectDisposedException.ThrowIf(_table.IsShuttingDown, this);
         ResolvedListenerOptions resolved = (options ?? new ListenerOptions()).ValidateAndNormalize();
 
-        TcpServerListener listener = TcpServerListener.CreateAndStart(
-            bindEndPoint,
-            _resolvedOptions,
-            resolved,
-            _table,
-            RemoveListener);
-
-        bool registered = false;
         using (_listenersLock.EnterScope())
         {
-            if (!_table.IsShuttingDown)
-            {
-                _listeners.Add(listener);
-                registered = true;
-            }
+            ObjectDisposedException.ThrowIf(_table.IsShuttingDown, this);
+            _inFlightListenerStarts++;
         }
 
-        if (!registered)
+        TcpServerListener? listener = null;
+        bool registered = false;
+        TaskCompletionSource? drainToComplete = null;
+
+        try
         {
-            listener.Dispose();
-            throw new ObjectDisposedException(nameof(NetworkHost));
+            listener = TcpServerListener.CreateAndStart(
+                bindEndPoint,
+                _resolvedOptions,
+                resolved,
+                _table,
+                RemoveListener);
         }
+        finally
+        {
+            using (_listenersLock.EnterScope())
+            {
+                if (listener is not null && !_table.IsShuttingDown)
+                {
+                    _listeners.Add(listener);
+                    registered = true;
+                }
+
+                if (--_inFlightListenerStarts == 0 && _listenerStartsDrainedTcs is not null)
+                {
+                    drainToComplete = _listenerStartsDrainedTcs;
+                    _listenerStartsDrainedTcs = null;
+                }
+            }
+
+            if (listener is not null && !registered)
+            {
+                listener.Dispose();
+            }
+
+            drainToComplete?.TrySetResult();
+        }
+
+        ObjectDisposedException.ThrowIf(!registered, this);
 
         return listener;
     }
@@ -142,15 +166,19 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
     /// <summary>
     /// Deterministically stops all listeners, cancels pending dials, stops the timeout reaper,
     /// aborts active connections, and waits for all slots to drain.
+    /// Canceling <paramref name="cancellationToken"/> cancels only the caller's wait without aborting shutdown.
     /// </summary>
     /// <param name="cancellationToken">Optional cancellation token for waiting on final slot drain.</param>
     public Task ShutdownAsync(CancellationToken cancellationToken = default)
     {
+        Task core;
         using (_listenersLock.EnterScope())
         {
-            _shutdownTask ??= ShutdownCoreAsync(cancellationToken);
-            return _shutdownTask;
+            _shutdownCoreTask ??= ShutdownCoreAsync();
+            core = _shutdownCoreTask;
         }
+
+        return cancellationToken.CanBeCanceled ? core.WaitAsync(cancellationToken) : core;
     }
 
     /// <inheritdoc />
@@ -165,9 +193,23 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
         ShutdownAsync().GetAwaiter().GetResult();
     }
 
-    private async Task ShutdownCoreAsync(CancellationToken cancellationToken)
+    private async Task ShutdownCoreAsync()
     {
-        _table.MarkShuttingDown();
+        Task? waitForListenerStarts = null;
+        using (_listenersLock.EnterScope())
+        {
+            _table.MarkShuttingDown();
+            if (_inFlightListenerStarts > 0)
+            {
+                _listenerStartsDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                waitForListenerStarts = _listenerStartsDrainedTcs.Task;
+            }
+        }
+
+        if (waitForListenerStarts is not null)
+        {
+            await waitForListenerStarts.ConfigureAwait(false);
+        }
 
         TcpServerListener[] listenersSnapshot;
         using (_listenersLock.EnterScope())
@@ -190,7 +232,7 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
         await _reaper.DisposeAsync().ConfigureAwait(false);
 
         _table.AbortAllActive(DisconnectReason.HostShutdown);
-        await _table.WaitForAllSlotsDrainedAsync(cancellationToken).ConfigureAwait(false);
+        await _table.WaitForAllSlotsDrainedAsync(CancellationToken.None).ConfigureAwait(false);
 
         if (_table.ActiveConnectionCount == 0)
         {

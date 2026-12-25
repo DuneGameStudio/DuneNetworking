@@ -128,10 +128,13 @@ internal sealed class ConnectionSlot : IDisposable
 
     internal bool TryGetTag(uint generation, out object? tag)
     {
-        if (Volatile.Read(ref _generation) == generation && CurrentCloseMode != CloseMode.Closed)
+        using (_sendLock.EnterScope())
         {
-            tag = Volatile.Read(ref _tag);
-            return true;
+            if (Volatile.Read(ref _generation) == generation && (CloseMode)_closeMode != CloseMode.Closed)
+            {
+                tag = Volatile.Read(ref _tag);
+                return true;
+            }
         }
 
         tag = null;
@@ -140,21 +143,24 @@ internal sealed class ConnectionSlot : IDisposable
 
     internal bool TrySetTag(uint generation, object? tag)
     {
-        if (Volatile.Read(ref _generation) == generation && CurrentCloseMode != CloseMode.Closed)
+        using (_sendLock.EnterScope())
         {
-            Volatile.Write(ref _tag, tag);
-            return true;
+            if (Volatile.Read(ref _generation) == generation && (CloseMode)_closeMode != CloseMode.Closed)
+            {
+                Volatile.Write(ref _tag, tag);
+                return true;
+            }
         }
 
         return false;
     }
 
-    internal ConnectionHandle Activate(Socket socket, PooledSlab recvSlab, PooledSlab sendSlab, object? initialTag)
+    internal ConnectionHandle Activate(Socket socket, EndPoint? remoteEndPoint, PooledSlab recvSlab, PooledSlab sendSlab, object? initialTag)
     {
         uint gen = _generation;
         var handle = new ConnectionHandle(_slotIndex, gen);
-        EndPoint? remoteEndPoint = socket.RemoteEndPoint;
         long now = Stopwatch.GetTimestamp();
+        bool abortedOnShutdown = false;
 
         using (_sendLock.EnterScope())
         {
@@ -164,7 +170,6 @@ internal sealed class ConnectionSlot : IDisposable
             _sendBuffer.Initialize(sendSlab);
             _remoteEndPoint = remoteEndPoint;
             Volatile.Write(ref _tag, initialTag);
-            _disconnectReason = DisconnectReason.None;
             _sendInFlight = false;
             _wasFlushing = false;
             _pendingSendChunk = Memory<byte>.Empty;
@@ -175,11 +180,42 @@ internal sealed class ConnectionSlot : IDisposable
             Volatile.Write(ref _partialFrameStartTicks, 0L);
             Volatile.Write(ref _flushDeadlineTicks, 0L);
             Volatile.Write(ref _activeIoOps, 1);
-            Volatile.Write(ref _closeMode, (int)CloseMode.Open);
+
+            if (_table!.IsShuttingDown)
+            {
+                _disconnectReason = DisconnectReason.HostShutdown;
+                Volatile.Write(ref _closeMode, (int)CloseMode.Aborted);
+                abortedOnShutdown = true;
+            }
+            else
+            {
+                _disconnectReason = DisconnectReason.None;
+                Volatile.Write(ref _closeMode, (int)CloseMode.Open);
+            }
+        }
+
+        if (abortedOnShutdown)
+        {
+            _socketGate.RequestClose();
+            ReleaseIoOp();
+            return handle;
         }
 
         var ctx = new ConnectionContext(this, handle, remoteEndPoint);
-        _callbacks!.OnConnected(ctx);
+        bool connectedOk = false;
+        try
+        {
+            _callbacks!.OnConnected(ctx);
+            connectedOk = true;
+        }
+        finally
+        {
+            if (!connectedOk)
+            {
+                Disconnect(gen, DisconnectReason.LocalDisconnect);
+                ReleaseIoOp();
+            }
+        }
 
         if (CurrentCloseMode == CloseMode.Open)
         {
@@ -442,11 +478,7 @@ internal sealed class ConnectionSlot : IDisposable
 
     private void TryReleasePausedReceive()
     {
-        if (Volatile.Read(ref _isRecvPaused) == 0)
-        {
-            return;
-        }
-
+        // Always synchronize under _backpressureLock to prevent a lost wakeup against TryPrepareReceiveMemoryOrPause.
         bool released = false;
         using (_backpressureLock.EnterScope())
         {
@@ -490,9 +522,32 @@ internal sealed class ConnectionSlot : IDisposable
                 return;
             }
 
-            bool pending = socket!.ReceiveAsync(_recvSaea);
-            _socketGate.Return();
-            ReleaseIoOp();
+            bool pending = false;
+            bool syncFailed = false;
+            try
+            {
+                pending = socket!.ReceiveAsync(_recvSaea);
+            }
+            catch (SocketException)
+            {
+                syncFailed = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                syncFailed = true;
+            }
+            finally
+            {
+                _socketGate.Return();
+                ReleaseIoOp();
+            }
+
+            if (syncFailed)
+            {
+                Disconnect(gen, DisconnectReason.TransportError);
+                ReleaseIoOp();
+                return;
+            }
 
             if (pending)
             {
@@ -688,9 +743,52 @@ internal sealed class ConnectionSlot : IDisposable
                 return;
             }
 
-            bool pending = socket!.SendAsync(_sendSaea);
-            _socketGate.Return();
-            ReleaseIoOp();
+            bool pending = false;
+            bool syncFailed = false;
+            try
+            {
+                pending = socket!.SendAsync(_sendSaea);
+            }
+            catch (SocketException)
+            {
+                syncFailed = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                syncFailed = true;
+            }
+            finally
+            {
+                _socketGate.Return();
+                ReleaseIoOp();
+            }
+
+            if (syncFailed)
+            {
+                using (_sendLock.EnterScope())
+                {
+                    _sendInFlight = false;
+                    CloseMode mode = (CloseMode)_closeMode;
+                    if (mode == CloseMode.Open && _disconnectReason == DisconnectReason.None)
+                    {
+                        _disconnectReason = DisconnectReason.TransportError;
+                    }
+                    else if (mode == CloseMode.Flushing)
+                    {
+                        _disconnectReason = DisconnectReason.TransportError;
+                    }
+
+                    if (mode != CloseMode.Closed)
+                    {
+                        Volatile.Write(ref _closeMode, (int)CloseMode.Aborted);
+                    }
+                }
+
+                _socketGate.RequestClose();
+                TryReleasePausedReceive();
+                ReleaseIoOp();
+                return;
+            }
 
             if (pending)
             {
@@ -824,29 +922,34 @@ internal sealed class ConnectionSlot : IDisposable
         _sendBuffer.ReleaseSlab();
 
         var oldContext = new ConnectionContext(this, new ConnectionHandle(_slotIndex, _generation), _remoteEndPoint);
-        _callbacks!.OnDisconnected(oldContext, reason);
-
-        using (_sendLock.EnterScope())
+        try
         {
-            Volatile.Write(ref _tag, null);
-            _remoteEndPoint = null;
-            Volatile.Write(ref _closeMode, (int)CloseMode.Closed);
+            _callbacks!.OnDisconnected(oldContext, reason);
         }
-
-        using (_backpressureLock.EnterScope())
+        finally
         {
-            uint next = _generation + 1;
-            if (next == 0)
+            using (_sendLock.EnterScope())
             {
-                next = 1;
+                Volatile.Write(ref _tag, null);
+                _remoteEndPoint = null;
+                Volatile.Write(ref _closeMode, (int)CloseMode.Closed);
             }
 
-            Volatile.Write(ref _generation, next);
-            Volatile.Write(ref _isRecvPaused, 0);
-            Volatile.Write(ref _outstandingSlabs, 0);
-        }
+            using (_backpressureLock.EnterScope())
+            {
+                uint next = _generation + 1;
+                if (next == 0)
+                {
+                    next = 1;
+                }
 
-        _table!.OnSlotFinalized(_slotIndex);
+                Volatile.Write(ref _generation, next);
+                Volatile.Write(ref _isRecvPaused, 0);
+                Volatile.Write(ref _outstandingSlabs, 0);
+            }
+
+            _table!.OnSlotFinalized(_slotIndex);
+        }
     }
 
     private static void OnReceiveCompletedStatic(object? sender, SocketAsyncEventArgs e)
@@ -879,7 +982,8 @@ internal sealed class ConnectionSlot : IDisposable
             return 0L;
         }
 
-        return (long)(duration.TotalSeconds * Stopwatch.Frequency);
+        double ticks = duration.TotalSeconds * Stopwatch.Frequency;
+        return ticks >= long.MaxValue / 2.0 ? long.MaxValue / 2 : (long)ticks;
     }
 
     private sealed class RecvContinuationWorkItem(ConnectionSlot slot) : IThreadPoolWorkItem
