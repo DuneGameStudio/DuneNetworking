@@ -14,6 +14,7 @@ internal sealed class PinnedSlabPool
 #endif
     private int _freeTop;
     private int _allocatedCount;
+    private Func<bool>? _testShouldFailSuperBlockAlloc;
 
     internal PinnedSlabPool(int sliceBytes, int maxSlices, int preAllocatedSlices = 0)
     {
@@ -76,19 +77,25 @@ internal sealed class PinnedSlabPool
         }
     }
 
+    internal void SetTestFailSuperBlockAlloc(Func<bool>? predicate)
+    {
+        using (_lock.EnterScope())
+        {
+            _testShouldFailSuperBlockAlloc = predicate;
+        }
+    }
+
     internal bool TryRent(out PooledSlab? slab, ConnectionSlot? ownerSlot = null, uint ownerGeneration = 0)
     {
         using (_lock.EnterScope())
         {
             if (_freeTop == 0)
             {
-                if (_allocatedCount >= MaxSlices)
+                if (_allocatedCount >= MaxSlices || !TryAllocateNextSuperBlockLocked())
                 {
                     slab = null;
                     return false;
                 }
-
-                AllocateNextSuperBlockLocked();
             }
 
             slab = _freeStack[--_freeTop];
@@ -118,31 +125,62 @@ internal sealed class PinnedSlabPool
 
     private void AllocateNextSuperBlockLocked()
     {
+        if (!TryAllocateNextSuperBlockLocked())
+        {
+            throw new InvalidOperationException("Failed to pre-allocate pinned slab superblock due to insufficient memory.");
+        }
+    }
+
+    private bool TryAllocateNextSuperBlockLocked()
+    {
+        if (_testShouldFailSuperBlockAlloc?.Invoke() == true)
+        {
+            return false;
+        }
+
         int remaining = MaxSlices - _allocatedCount;
         int count = Math.Min(SlicesPerBlock, remaining);
         int neededCapacity = _allocatedCount + count;
+        int savedFreeTop = _freeTop;
+        int savedAllocatedCount = _allocatedCount;
 
-        if (neededCapacity > _freeStack.Length)
+        // Cold-path BCL boundary: GC.AllocateUninitializedArray has no Try* variant.
+        try
         {
-            int newCapacity = (int)Math.Min(MaxSlices, Math.Max((long)neededCapacity, (long)_freeStack.Length * 2));
-            Array.Resize(ref _freeStack, newCapacity);
+            if (neededCapacity > _freeStack.Length)
+            {
+                int newCapacity = (int)Math.Min(MaxSlices, Math.Max((long)neededCapacity, (long)_freeStack.Length * 2));
+                Array.Resize(ref _freeStack, newCapacity);
 #if DEBUG
-            Array.Resize(ref _inPool, newCapacity);
+                Array.Resize(ref _inPool, newCapacity);
 #endif
+            }
+
+            byte[] superBlock = GC.AllocateUninitializedArray<byte>(count * SliceBytes, pinned: true);
+            var slabs = new PooledSlab[count];
+            int baseSliceIndex = savedAllocatedCount;
+
+            for (int i = 0; i < count; i++)
+            {
+                slabs[i] = new PooledSlab(superBlock, i * SliceBytes, SliceBytes, baseSliceIndex + i, this);
+            }
+
+            _allocatedCount = baseSliceIndex + count;
+            for (int i = count - 1; i >= 0; i--)
+            {
+                _freeStack[_freeTop++] = slabs[i];
+#if DEBUG
+                _inPool[slabs[i].SliceIndex] = true;
+#endif
+            }
+
+            return true;
         }
-
-        byte[] superBlock = GC.AllocateUninitializedArray<byte>(count * SliceBytes, pinned: true);
-        int baseSliceIndex = _allocatedCount;
-        _allocatedCount += count;
-
-        for (int i = count - 1; i >= 0; i--)
+        catch (OutOfMemoryException)
         {
-            int sliceIndex = baseSliceIndex + i;
-            var slab = new PooledSlab(superBlock, i * SliceBytes, SliceBytes, sliceIndex, this);
-            _freeStack[_freeTop++] = slab;
-#if DEBUG
-            _inPool[sliceIndex] = true;
-#endif
+            _freeTop = savedFreeTop;
+            _allocatedCount = savedAllocatedCount;
+            return false;
         }
     }
 }

@@ -60,11 +60,31 @@ internal struct ReceiveSlabBuffer
         uint ownerGeneration,
         int maxInFlightReceiveSlabs,
         ref int outstandingSlabs,
-        out Memory<byte> writeMemory)
+        out Memory<byte> writeMemory) =>
+        TryPrepareWriteMemory(
+            requiredFrameBytes,
+            recvPool,
+            ownerSlot,
+            ownerGeneration,
+            maxInFlightReceiveSlabs,
+            ref outstandingSlabs,
+            out writeMemory,
+            out _);
+
+    internal bool TryPrepareWriteMemory(
+        int requiredFrameBytes,
+        PinnedSlabPool recvPool,
+        ConnectionSlot? ownerSlot,
+        uint ownerGeneration,
+        int maxInFlightReceiveSlabs,
+        ref int outstandingSlabs,
+        out Memory<byte> writeMemory,
+        out bool poolExhausted)
     {
         Debug.Assert(_currentSlab is not null);
         Debug.Assert(requiredFrameBytes > 0 && requiredFrameBytes <= _currentSlab.Capacity);
 
+        poolExhausted = false;
         PooledSlab slab = _currentSlab;
         int capacity = slab.Capacity;
         int unread = _writeOffset - _readOffset;
@@ -105,6 +125,7 @@ internal struct ReceiveSlabBuffer
 
         if (!recvPool.TryRent(out PooledSlab? nextSlab, ownerSlot, ownerGeneration))
         {
+            poolExhausted = true;
             writeMemory = Memory<byte>.Empty;
             return false;
         }

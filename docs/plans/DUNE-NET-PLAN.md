@@ -60,6 +60,7 @@ DuneNetworking/
 │       │   └── NetworkHostOptionsTests.cs
 │       ├── Buffers/
 │       │   ├── PinnedSlabPoolTests.cs
+│       │   ├── PinnedSlabPoolOomTests.cs
 │       │   ├── ReceiveSlabBufferTests.cs
 │       │   └── OutboundBipBufferTests.cs
 │       ├── Framing/
@@ -131,10 +132,10 @@ flowchart LR
    - Multi-slot POH super-block growth (`slicesPerBlock = Math.Max(1, TargetSuperBlockBytes / sliceBytes)`, capped to `MaxSlices`), pre-warming `preAllocatedCount` slices in constructor.
    - `PooledSlab.AsPinnedMemory(int subOffset, int count)` via `MemoryMarshal.CreateFromPinnedArray`.
    - Atomic `AddRef()` / `Release()` triggering pool return (`remaining == 0`) and owner backpressure wakeup (`remaining == 0` or `remaining == 1` when paused).
-   - Thread-safe O(1) `TryRent` / `Return` with `DEBUG` double-return detection.
+   - Thread-safe O(1) `TryRent` / `Return` with `DEBUG` double-return detection and cold-path `catch (OutOfMemoryException)` rollback inside `TryAllocateNextSuperBlockLocked()`.
 2. **`ReceiveSlabBuffer`:**
    - `LeaseFrame(int headerBytes, int payloadBytes)` → mints `FrameLease` (`AddRef()`) and advances `_readOffset`.
-   - `TryPrepareWriteMemory(int requiredFrameBytes, out Memory<byte> writeMemory)`:
+   - `TryPrepareWriteMemory(int requiredFrameBytes, out Memory<byte> writeMemory, out bool poolExhausted)`:
      - Fast reset when drained & `_refCount == 1`.
      - Write-ahead in same slab even when external `FrameLease`s exist (`_refCount > 1`).
      - In-place tail compaction when `_refCount == 1`.
@@ -183,6 +184,7 @@ flowchart LR
    - **`SocketGate` 16-Thread Hammer Test:** 1,000,000 concurrent `TryBorrow`/`Return`/`RequestClose` races verifying `Dispose` fires **exactly once**, zero borrows succeed after dispose, and zero disposes overlap active borrows.
    - **Ordering & Teardown Race Stress Test:** 200 concurrent loopback connections exchanging full-duplex bursts while external threads hammer `TrySend`, `Disconnect`, and `DisconnectAfterFlush`; assert `0` `ObjectDisposedException`s, `OnConnected == 1`, `OnDisconnected == 1`, `ctx.Tag` intact in `OnDisconnected`, and deferred `FrameLease`s remain readable even after `ConnectionSlot` recycles.
    - **`DisconnectAfterFlush` Verification:** Queue `64 KiB` of frames inside `OnFrame` and call `DisconnectAfterFlush()`; assert peer receives 100% of `64 KiB` + clean TCP FIN (`0`-byte read) with zero `Task.Delay` hacks.
+   - **`PinnedSlabPoolOomTests.cs`:** Deterministic super-block OOM tests proving clean `TryRent` recovery, `RecvPool`/`SendPool` activation rollback with `0` leaks, and receive-rotation pause/resume with no infinite spin.
    - **Backpressure Pause/Resume Test:** Set `MaxInFlightReceiveSlabs = 2` (and also test `= 1`), hold `FrameLease`s without disposing until `ReceiveLoop` pauses, verify TCP pauses without dropping frames or killing via Slowloris, then dispose `FrameLease`s and verify automatic resume & 100% frame delivery; also test `Disconnect()` while paused releases cleanly with `0` leaked slabs.
 
 ---

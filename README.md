@@ -17,7 +17,7 @@ A standalone, zero-copy, zero-steady-state-allocation **length-prefix framing TC
 - Accepting incoming connections and dialing outgoing ones (with timeouts and cancellation)
 - Framing raw TCP byte streams into complete messages using a configurable **`1`, `2`, or `4`-byte little-endian length prefix**
 - Keeping payloads in pinned memory (`PinnedSlabPool` + `FrameLease` on receive, `OutboundBipBuffer` on send) for **zero user-space payload copies** and **`0 B` steady-state allocations**
-- Graceful flush-close (`DisconnectAfterFlush`), cold-path receive backpressure, and shared timeout reaping (Slowloris partial-frame, inbound idle, flush-close)
+- Graceful flush-close (`DisconnectAfterFlush`), cold-path receive backpressure (including graceful pause/reject under slab-pool OOM), and shared timeout reaping (Slowloris partial-frame, inbound idle, flush-close)
 
 It intentionally imposes **no threading model, no packet format, no serialization library, and no encryption policy** — bring whatever execution model, dispatcher, protocol, or scheduler fits your app.
 
@@ -152,7 +152,7 @@ SendStatus status = host.TrySend(handle, maxPayloadLength: 5, ref writer);
 | `IdleTimeout` | `TimeSpan.Zero` | Inbound-only idle timeout (disabled by default) |
 | `FlushCloseTimeout` | `5 s` | Max drain time for `DisconnectAfterFlush` |
 
-> **Tip for high-scale Linux deployments:** Default `128 KiB` slabs reserve `256 KiB` virtual POH per connection. For small-packet apps, `4 KiB–16 KiB` slabs cut RAM usage dramatically with identical latency. If allocating large POH totals near system RAM, raise `.NET`'s heap cap via `DOTNET_GCHeapHardLimit` (or hex `DOTNET_GCHeapHardLimitPercent`) and verify OS limits (`ulimit -n`, `net.netfilter.nf_conntrack_max`, `fs.file-max`).
+> **Tip for high-scale Linux deployments:** Default `128 KiB` slabs reserve `256 KiB` virtual POH per connection. For small-packet apps, `4 KiB–16 KiB` slabs cut RAM usage dramatically with identical latency. If allocating large POH totals near system RAM, raise `.NET`'s heap cap via `DOTNET_GCHeapHardLimit` (or hex `DOTNET_GCHeapHardLimitPercent`) and verify OS limits (`ulimit -n`, `net.netfilter.nf_conntrack_max`, `fs.file-max`). If an `8 MiB` super-block allocation still hits `OutOfMemoryException`, `PinnedSlabPool` catches and rolls it back cleanly — rejecting new connections or pausing receive rotation without crashing live peers.
 
 ## Performance Notes (`.NET 11`, Linux Loopback, Ryzen 5 3600)
 
@@ -162,6 +162,7 @@ SendStatus status = host.TrySend(handle, maxPayloadLength: 5, ref writer);
 
 ## Documentation
 
+- [Tuning Guide](docs/TUNING-GUIDE.md)
 - [Architectural & Functional Specification](docs/specs/DUNE-NET-SPEC.md)
 - [Implementation & Verification Plan](docs/plans/DUNE-NET-PLAN.md)
 

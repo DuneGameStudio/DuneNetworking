@@ -22,7 +22,7 @@
    - **Full-duplex I/O:** Receive and send syscalls never share a lock (`SocketGate` is lock-free atomic).
 5. **The Dune Exception Standard:**
    - **Zero `try/catch` for internal state, concurrency, or control flow.** Every lifecycle race (`Socket` close vs I/O, slot recycling, timeout reaping, backpressure) is eliminated structurally via atomic ownership (`SocketGate`, `_activeIoOps`, generation checks, `Try*` returns). All hot-path and teardown code in `DuneNetworking` contains **0 `try/catch` blocks**.
-   - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`) and `Socket.Shutdown(SocketShutdown.Send)` (graceful flush close in `SocketGate` before `Dispose()`, required on Linux because `Socket.Dispose()` with a parked `ReceiveAsync` forces `SO_LINGER(1,0)` RST) isolate a single-call `catch (SocketException)`.
+   - **Narrow boundary adapters ONLY for `.NET` BCL APIs with no `Try*` variant:** `IPEndPoint` and IP literals bypass DNS completely (`0` `try/catch`). Only `Dns.GetHostAddressesAsync` (for DNS hostnames in `TcpClientDialer`), `Socket.Shutdown(SocketShutdown.Send)` (graceful flush close in `SocketGate` before `Dispose()`, required on Linux because `Socket.Dispose()` with a parked `ReceiveAsync` forces `SO_LINGER(1,0)` RST), and cold-path `PinnedSlabPool.TryAllocateNextSuperBlockLocked` (`catch (OutOfMemoryException)` around `GC.AllocateUninitializedArray` so pool exhaustion rejects/pauses cleanly instead of crashing the host) isolate a single-call `catch`.
    - **Startup errors fail fast:** Invalid options or `Bind`/`Listen` errors (`SocketException`) propagate directly to the caller while cleaning up any local unbound `Socket` deterministically (`using`/ownership transfer, no `catch`).
    - **`ITransportCallbacks` contract:** `DuneNetworking` invokes transport callbacks without `try/catch`; implementations must not throw and should hand `FrameLease` off to their own execution model if running untrusted application logic.
 
@@ -319,7 +319,7 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
     - `Release()` decrements `_refCount`:
       - If `remaining == 0`: captures `(ownerSlot, ownerGen)`, clears `_ownerSlot = null`, returns `this` to `_pool`, and calls `ownerSlot?.OnSlabFreed(ownerGen)`.
       - If `remaining == 1`: fast-path checks `ownerSlot != null && Volatile.Read(ref ownerSlot._isRecvPaused) != 0`; if paused (e.g., `MaxInFlightReceiveSlabs == 1`), calls `ownerSlot.TryResumeReceive(ownerGen)`.
-- **Thread-Safe O(1) Rent/Return:** Guarded by `System.Threading.Lock`, backed by an `int[]` free-index stack and a `DEBUG` double-return guard. Partial-rent failure in `TryActivate` rolls back cleanly (`_recvPool` slab released if `_sendPool` rent fails).
+- **Thread-Safe O(1) Rent/Return:** Guarded by `System.Threading.Lock`, backed by an `int[]` free-index stack and a `DEBUG` double-return guard. `TryAllocateNextSuperBlockLocked()` wraps cold-path `GC.AllocateUninitializedArray` in an isolated `catch (OutOfMemoryException)` (rolling back `_freeTop` and `_allocatedCount` and returning `false`) so pool growth exhaustion rejects new connections or pauses receive rotation cleanly instead of crashing the process. Partial-rent failure in `TryActivate` rolls back cleanly (`_recvPool` slab released if `_sendPool` rent fails).
 
 #### 4.1.2 `ReceiveSlabBuffer` (Zero-Copy Rotating & Compacting Receiver)
 - **State:** `PooledSlab? _currentSlab`, `int _readOffset`, `int _writeOffset` (`0 <= _readOffset <= _writeOffset <= Capacity`). Mutated exclusively by the single active `RunReceiveLoop` of the owning `ConnectionSlot`.
@@ -334,7 +334,7 @@ public sealed class NetworkHost : IAsyncDisposable, IDisposable
   4. **Slab Rotation (`Volatile.Read(ref _currentSlab._refCount) > 1`):**
      User threads are still reading earlier frames in `_currentSlab`. Attempts to rent a fresh `PooledSlab` from `_recvPool` (bounded by `MaxInFlightReceiveSlabs`):
      - On success: increments `_outstandingSlabs`, copies only trailing unread partial bytes (usually `0` bytes) to `[0 .. unread)` of the new slab, swaps `_currentSlab = nextSlab` (`_readOffset = 0; _writeOffset = unread`), and calls `oldSlab.Release()` (handing sole remaining ownership of `oldSlab` to the outstanding `FrameLease`s).
-     - On cap reached (`_outstandingSlabs >= MaxInFlightReceiveSlabs`): returns `false`, signaling `ConnectionSlot` to enter cold-path TCP backpressure pause until a slab drains.
+     - On cap reached (`_outstandingSlabs >= MaxInFlightReceiveSlabs`) **or** pool exhaustion/OOM (`TryRent == false`, returning `out bool poolExhausted = true`): returns `false`, signaling `ConnectionSlot` to enter cold-path TCP backpressure pause (never spinning when `poolExhausted == true`) until a slab drains and `RefCount` drops back to `1`.
 - **Zero-Byte False-FIN Impossibility:** Because `Capacity >= headerSize + MaxPayloadLength`, whenever `TryPrepareWriteMemory` returns `true`, `writeMemory.Length > 0` is guaranteed for every valid incomplete frame.
 
 #### 4.1.3 `OutboundBipBuffer`

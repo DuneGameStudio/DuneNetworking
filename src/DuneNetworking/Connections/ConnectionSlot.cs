@@ -520,7 +520,8 @@ internal sealed class ConnectionSlot : IDisposable
                 generation,
                 _options.MaxInFlightReceiveSlabs,
                 ref _outstandingSlabs,
-                out writeMemory))
+                out writeMemory,
+                out bool poolExhausted))
             {
                 return true;
             }
@@ -535,7 +536,7 @@ internal sealed class ConnectionSlot : IDisposable
                     shouldAbortExit = true;
                 }
                 else if (_receiveBuffer.CurrentSlab?.RefCount == 1 ||
-                    Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs)
+                    (!poolExhausted && Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs))
                 {
                     shouldRetry = true;
                 }
