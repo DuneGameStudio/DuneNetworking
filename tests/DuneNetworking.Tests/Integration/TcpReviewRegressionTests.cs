@@ -222,6 +222,120 @@ public sealed class TcpReviewRegressionTests
         await server.ShutdownAsync(ct);
     }
 
+    [Fact]
+    public async Task SlotActivate_WhenShuttingDown_ReturnsFalse_SkipsCallbacks_AndLeavesZeroLeaks()
+    {
+        var options = new NetworkHostOptions
+        {
+            MaxConnections = 2,
+            PreAllocatedConnections = 1,
+            ReceiveBufferBytes = 4_096,
+            SendBufferBytes = 4_096,
+            MaxPayloadLength = 1_024,
+            ReaperInterval = TimeSpan.Zero,
+        }.ValidateAndNormalize();
+
+        int connected = 0;
+        int disconnected = 0;
+        var callbacks = new CountingCallbacks(
+            () => Interlocked.Increment(ref connected),
+            () => Interlocked.Increment(ref disconnected));
+
+        var table = new ConnectionTable(options, callbacks);
+        (Socket serverSock, Socket clientSock) = Connections.ConnectionLifecycleTests.CreateLoopbackPair();
+
+        using (serverSock)
+        using (clientSock)
+        {
+            // Simulate ConnectionTable.TryActivate having popped slot 0 and incremented _activeSlotCount
+            // immediately before ShutdownAsync flips IsShuttingDown.
+            var freeSlotsField = typeof(ConnectionTable).GetField("_freeSlots", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var activeCountField = typeof(ConnectionTable).GetField("_activeSlotCount", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var freeSlots = (FreeSlotStack)freeSlotsField.GetValue(table)!;
+            Assert.True(freeSlots.TryPop(out int slotIndex));
+            activeCountField.SetValue(table, 1);
+
+            ConnectionSlot slot = table.GetSlot(slotIndex);
+            uint genBefore = slot.Generation;
+
+            Assert.True(table.RecvPool.TryRent(out DuneNetworking.Buffers.PooledSlab? recvSlab));
+            Assert.True(table.SendPool.TryRent(out DuneNetworking.Buffers.PooledSlab? sendSlab));
+
+            table.MarkShuttingDown();
+
+            bool activated = slot.Activate(serverSock, serverSock.RemoteEndPoint, recvSlab!, sendSlab!, null, out ConnectionHandle handle);
+
+            Assert.False(activated);
+            Assert.False(handle.IsValid);
+            Assert.Equal(0, connected);
+            Assert.Equal(0, disconnected);
+            Assert.Equal(CloseMode.Closed, slot.CurrentCloseMode);
+            Assert.NotEqual(0u, slot.Generation);
+            Assert.NotEqual(genBefore, slot.Generation);
+            Assert.Equal(0, table.ActiveConnectionCount);
+            Assert.Equal(table.RecvPool.AllocatedCount, table.RecvPool.FreeCount);
+            Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
+
+            // Caller still owns the socket and can dispose it cleanly.
+            Assert.NotNull(serverSock.RemoteEndPoint);
+        }
+
+        await table.WaitForAllSlotsDrainedAsync(TestContext.Current.CancellationToken);
+        table.DisposeSlotPrimitives();
+    }
+
+    [Fact]
+    public async Task ConnectAsync_Racing_ShutdownAsync_NeverFiresOnDisconnectedWithoutOnConnected()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new NetworkHost(new NetworkHostOptions { MaxConnections = 64, ReaperInterval = TimeSpan.Zero }, new NullCallbacks());
+        TcpServerListener listener = server.StartListener(new IPEndPoint(IPAddress.Loopback, 0));
+
+        for (int iter = 0; iter < 50; iter++)
+        {
+            int connected = 0;
+            int disconnected = 0;
+            var callbacks = new CountingCallbacks(
+                () => Interlocked.Increment(ref connected),
+                () => Interlocked.Increment(ref disconnected));
+
+            var client = new NetworkHost(new NetworkHostOptions
+            {
+                MaxConnections = 4,
+                PreAllocatedConnections = 1,
+                ReceiveBufferBytes = 4_096,
+                SendBufferBytes = 4_096,
+                MaxPayloadLength = 1_024,
+                ReaperInterval = TimeSpan.Zero,
+            }, callbacks);
+
+            Task<ConnectResult> connectTask = client.ConnectAsync(listener.BoundEndPoint, TimeSpan.FromSeconds(3), cancellationToken: ct);
+            Task shutdownTask = client.ShutdownAsync(ct);
+
+            await Task.WhenAll(connectTask, shutdownTask).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            ConnectResult res = await connectTask;
+
+            Assert.Equal(connected, disconnected);
+            if (res.IsSuccess)
+            {
+                Assert.True(connected >= 1);
+            }
+            else
+            {
+                Assert.False(res.IsSuccess);
+            }
+
+            Assert.Equal(0, client.ActiveConnectionCount);
+        }
+    }
+
+    private sealed class CountingCallbacks(Action onConnected, Action onDisconnected) : ITransportCallbacks
+    {
+        public void OnConnected(ConnectionContext ctx) => onConnected();
+        public void OnFrame(ConnectionContext ctx, FrameLease lease) => lease.Dispose();
+        public void OnDisconnected(ConnectionContext ctx, DisconnectReason reason) => onDisconnected();
+    }
+
     private sealed class NullCallbacks : ITransportCallbacks
     {
         public void OnConnected(ConnectionContext ctx) { }

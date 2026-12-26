@@ -143,7 +143,7 @@ SendStatus status = host.TrySend(handle, maxPayloadLength: 5, ref writer);
 | `MaxConnections` | `4,096` | Maximum simultaneous connections |
 | `PreAllocatedConnections` | `min(256, MaxConnections)` | Slabs pre-warmed at startup |
 | `HeaderWidth` | `TwoBytes` | Little-endian length prefix (`OneByte`, `TwoBytes`, `FourBytes`) |
-| `MaxPayloadLength` | `65,535` (`255` for `OneByte`) | Largest allowed frame body |
+| `MaxPayloadLength` | `65,535` (`255` for `OneByte`), clamped to `ReceiveBufferBytes - (int)HeaderWidth` | Largest allowed frame body |
 | `ReceiveBufferBytes` / `SendBufferBytes` | `131,072` (128 KiB) | Per-slab / per-connection pinned buffer size (lower for high density) |
 | `MaxInFlightReceiveSlabs` | `16` | Receive slabs buffered before pausing TCP reads |
 | `TcpNoDelay` | `true` | Disables Nagle's algorithm for low latency |

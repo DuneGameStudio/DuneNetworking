@@ -176,9 +176,12 @@ public sealed class NetworkHostOptions
             throw new ArgumentOutOfRangeException(nameof(SocketSendBufferBytes), SocketSendBufferBytes, "SocketSendBufferBytes cannot be negative.");
         }
 
-        if (ReaperInterval < TimeSpan.Zero)
+        if (ReaperInterval < TimeSpan.Zero || ReaperInterval.TotalMilliseconds > uint.MaxValue - 1L)
         {
-            throw new ArgumentOutOfRangeException(nameof(ReaperInterval), ReaperInterval, "ReaperInterval cannot be negative.");
+            throw new ArgumentOutOfRangeException(
+                nameof(ReaperInterval),
+                ReaperInterval,
+                $"ReaperInterval must be between TimeSpan.Zero and {uint.MaxValue - 1L} ms.");
         }
 
         if (PartialFrameTimeout < TimeSpan.Zero)

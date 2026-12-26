@@ -60,6 +60,12 @@ internal sealed class TcpClientDialer : IDisposable
 
             if (IPAddress.TryParse(dnsEndPoint.Host, out IPAddress? parsedIp))
             {
+                if (dnsEndPoint.AddressFamily != AddressFamily.Unspecified &&
+                    parsedIp.AddressFamily != dnsEndPoint.AddressFamily)
+                {
+                    return Task.FromResult(new ConnectResult(ConnectionHandle.Invalid, SocketError.AddressFamilyNotSupported));
+                }
+
                 return DialIpEndPointAsync(new IPEndPoint(parsedIp, dnsEndPoint.Port), connectTimeout, initialTag, cancellationToken);
             }
 
@@ -130,7 +136,8 @@ internal sealed class TcpClientDialer : IDisposable
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, cancellationToken);
             if (hasBoundedTimeout)
             {
-                linkedCts.CancelAfter((int)Math.Min(int.MaxValue, Math.Max(1L, (long)connectTimeout.TotalMilliseconds)));
+                long dnsDelayMs = Math.Min(MaxTimerMilliseconds, Math.Max(1L, (long)connectTimeout.TotalMilliseconds));
+                linkedCts.CancelAfter(TimeSpan.FromMilliseconds(dnsDelayMs));
             }
 
             (addresses, dnsError) = await TryResolveHostAsync(dnsEndPoint.Host, linkedCts.Token).ConfigureAwait(false);
@@ -141,6 +148,14 @@ internal sealed class TcpClientDialer : IDisposable
                 !shutdownToken.IsCancellationRequested)
             {
                 dnsTimedOut = true;
+            }
+            else if (addresses is not null && dnsEndPoint.AddressFamily != AddressFamily.Unspecified)
+            {
+                addresses = Array.FindAll(addresses, ip => ip.AddressFamily == dnsEndPoint.AddressFamily);
+                if (addresses.Length == 0)
+                {
+                    dnsError = SocketError.HostNotFound;
+                }
             }
         }
         finally

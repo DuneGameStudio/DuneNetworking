@@ -167,4 +167,41 @@ public sealed class TcpClientDialerTests
         await clientHost.ShutdownAsync(TestContext.Current.CancellationToken);
         await serverHost.ShutdownAsync(TestContext.Current.CancellationToken);
     }
+
+    [Fact]
+    public async Task ConnectAsync_DnsEndPoint_FiltersByAddressFamily()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var serverCallbacks = new TagCapturingCallbacks();
+        await using var serverHost = new NetworkHost(new NetworkHostOptions { MaxConnections = 4 }, serverCallbacks);
+        TcpServerListener listener = serverHost.StartListener(new IPEndPoint(IPAddress.Loopback, 0));
+
+        var clientCallbacks = new TagCapturingCallbacks();
+        await using var clientHost = new NetworkHost(new NetworkHostOptions { MaxConnections = 4 }, clientCallbacks);
+
+        // IP-literal family mismatch returns AddressFamilyNotSupported.
+        ConnectResult literalMismatch = await clientHost.ConnectAsync(
+            new DnsEndPoint("127.0.0.1", listener.BoundEndPoint.Port, AddressFamily.InterNetworkV6),
+            connectTimeout: TimeSpan.FromSeconds(3),
+            cancellationToken: ct);
+        Assert.False(literalMismatch.IsSuccess);
+        Assert.Equal(SocketError.AddressFamilyNotSupported, literalMismatch.SocketError);
+
+        // Hostname constrained to IPv6 must NOT connect to the IPv4-only listener via 127.0.0.1.
+        ConnectResult ipv6Only = await clientHost.ConnectAsync(
+            new DnsEndPoint("localhost", listener.BoundEndPoint.Port, AddressFamily.InterNetworkV6),
+            connectTimeout: TimeSpan.FromSeconds(3),
+            cancellationToken: ct);
+        Assert.False(ipv6Only.IsSuccess);
+
+        // Hostname constrained to IPv4 succeeds against the IPv4-only listener.
+        ConnectResult ipv4Only = await clientHost.ConnectAsync(
+            new DnsEndPoint("localhost", listener.BoundEndPoint.Port, AddressFamily.InterNetwork),
+            connectTimeout: TimeSpan.FromSeconds(3),
+            cancellationToken: ct);
+        Assert.True(ipv4Only.IsSuccess, $"Expected IPv4-filtered localhost dial to succeed, got {ipv4Only.SocketError}");
+
+        await clientHost.ShutdownAsync(ct);
+        await serverHost.ShutdownAsync(ct);
+    }
 }

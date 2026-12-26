@@ -233,7 +233,7 @@ public sealed class NetworkHostOptions
     public int? PreAllocatedConnections { get; init; } // Defaults to Math.Min(256, MaxConnections)
 
     public LengthPrefixWidth HeaderWidth { get; init; } = LengthPrefixWidth.TwoBytes;
-    public int? MaxPayloadLength { get; init; }        // Defaults to 65_535 (or 255 for OneByte)
+    public int? MaxPayloadLength { get; init; }        // Defaults to 65_535 (or 255 for OneByte), clamped to ReceiveBufferBytes - (int)HeaderWidth
 
     public int ReceiveBufferBytes { get; init; } = 131_072; // 128 KiB per slab
     public int SendBufferBytes { get; init; } = 131_072;    // 128 KiB per active connection
@@ -423,7 +423,7 @@ stateDiagram-v2
 - **Activation Sequence (`TryActivate`):**
   1. Pop `slotIndex` from `FreeSlotStack`; update `HighWaterSlotIndex` monotonically; increment `_activeSlotCount`.
   2. Rent 1 receive `PooledSlab` from `_recvPool` and 1 send `PooledSlab` from `_sendPool` (if send rent fails, release receive slab, push slot back, decrement count, return `false`).
-  3. Under `_sendLock` (and `_backpressureLock` reset): initialize `_socketGate.Reset(socket)`, buffers, framer, `_outstandingSlabs = 1`, `_isRecvPaused = 0`, `_tag = initialTag`, `_remoteEndPoint = socket.RemoteEndPoint`, `_disconnectReason = DisconnectReason.None`, `_lastRecvTicks = Stopwatch.GetTimestamp()`, `_partialFrameStartTicks = 0`, `_flushDeadlineTicks = 0`, `_sendInFlight = false`, `_activeIoOps = 1`, and publish `Volatile.Write(ref _closeMode, (int)CloseMode.Open)` last (so `TimeoutReaper` never observes an uninitialized `Open` slot).
+  3. Under `_sendLock`, first check `IsShuttingDown`: if shutting down, reset the slot to `Closed` (`_activeIoOps = 0`, `_socketGate.MarkClosed()`), advance `_generation`, release both slabs, return the slot to `FreeSlotStack`, decrement `_activeSlotCount`, skip both `OnConnected` and `OnDisconnected`, and return `false` (leaving the caller to dispose `socket`). Otherwise initialize `_socketGate.Reset(socket)`, buffers, framer, `_outstandingSlabs = 1`, `_isRecvPaused = 0`, `_tag = initialTag`, `_remoteEndPoint = socket.RemoteEndPoint`, `_disconnectReason = DisconnectReason.None`, `_lastRecvTicks = Stopwatch.GetTimestamp()`, `_partialFrameStartTicks = 0`, `_flushDeadlineTicks = 0`, `_sendInFlight = false`, `_activeIoOps = 1`, and publish `Volatile.Write(ref _closeMode, (int)CloseMode.Open)` last (so `TimeoutReaper` never observes an uninitialized `Open` slot).
   4. Invoke `callbacks.OnConnected(ctx)` synchronously.
   5. If `(CloseMode)Volatile.Read(ref _closeMode) == CloseMode.Open`, enter `RunReceiveLoop(inlineBudget: Options.InlineCompletionsBudget)`; otherwise call `ReleaseIoOp()`, firing `OnDisconnected` *after* `OnConnected` has returned (and after any pending `DisconnectAfterFlush` send finishes!).
 - **Inbound `RunReceiveLoop(int inlineBudget)`:**
@@ -548,14 +548,14 @@ stateDiagram-v2
 | `MaxConnections` | `4,096` | `>= 1` |
 | `PreAllocatedConnections` | `min(256, MaxConnections)` | `0 .. MaxConnections` |
 | `HeaderWidth` | `TwoBytes` (`2`) | `OneByte (1)`, `TwoBytes (2)`, or `FourBytes (4)` |
-| `MaxPayloadLength` | `65,535` (`255` if `OneByte`) | `OneByte`: `1..255`; `TwoBytes`: `1..65,535`; `FourBytes`: `1..(ReceiveBufferBytes - 4)` |
+| `MaxPayloadLength` | `65,535` (`255` if `OneByte`), clamped to `ReceiveBufferBytes - (int)HeaderWidth` | `OneByte`: `1..255`; `TwoBytes`: `1..65,535`; `FourBytes`: `1..(ReceiveBufferBytes - 4)` |
 | `ReceiveBufferBytes` | `131,072` (`128 KiB`) | `>= (int)HeaderWidth + MaxPayloadLength`, `<= 16,777,216` (`16 MiB`) |
 | `SendBufferBytes` | `131,072` (`128 KiB`) | `>= (int)HeaderWidth + MaxPayloadLength`, `<= 16,777,216` (`16 MiB`) (recommended `>= 2 * (HeaderWidth + MaxPayloadLength)`) |
 | `MinReceiveTailBytes` | `min(4,096, ReceiveBufferBytes / 4)` | `>= (int)HeaderWidth` and `<= ReceiveBufferBytes / 2` |
 | `MaxInFlightReceiveSlabs` | `16` (`2 MiB` / conn) | `>= 1` |
 | `InlineCompletionsBudget` | `16` | `1 .. 256` |
 | `ListenerOptions.Backlog` | `2,048` | `>= 1` |
-| `ReaperInterval` | `250 ms` | `>= TimeSpan.Zero` (`Zero` disables `TimeoutReaper`) |
+| `ReaperInterval` | `250 ms` | `>= TimeSpan.Zero` and `<= uint.MaxValue - 1 ms` (`4,294,967,294 ms`) (`Zero` disables `TimeoutReaper`) |
 | `PartialFrameTimeout` | `5 s` | `>= TimeSpan.Zero` (`Zero` disables Slowloris reaper) |
 | `IdleTimeout` | `TimeSpan.Zero` (disabled) | `>= TimeSpan.Zero` (inbound-only dead-peer check) |
 | `FlushCloseTimeout` | `5 s` | `> TimeSpan.Zero` |

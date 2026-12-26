@@ -168,7 +168,7 @@ flowchart LR
 
 ### Phase 3 — `Connections` Module (`SocketGate`, `FreeSlotStack`, `ConnectionSlot`, `ConnectionTable`)
 
-**Goal:** Implement lock-free `SocketGate`, full-duplex iterative receive/send loops (`0` `try/catch`), `FrameLease` handoff, cold-path TCP backpressure pause/resume, `Disconnect` / `DisconnectAfterFlush`, and strict lifecycle ordering.
+**Goal:** Implement lock-free `SocketGate`, full-duplex iterative receive/send loops (with isolated cold-path BCL boundary guards around synchronous socket throws), `FrameLease` handoff, cold-path TCP backpressure pause/resume, `Disconnect` / `DisconnectAfterFlush`, and strict lifecycle ordering.
 
 1. **`SocketGate`:**
    - 32-bit atomic `_state` (`CloseRequestedBit | ActiveBorrowers`), `Reset`, `TryBorrow`, `Return`, `RequestClose`, single-winner `DisposeSocket`.
@@ -177,8 +177,8 @@ flowchart LR
 3. **`ConnectionSlot`:**
    - Reusable `_recvSaea`, `_sendSaea`, `RecvContinuationWorkItem`, `SendContinuationWorkItem`.
    - `TryActivate`: dual slab rent + partial-rent rollback, publish `CloseMode.Open` last, invoke `OnConnected`, start `RunReceiveLoop`.
-   - `RunReceiveLoop` + `ProcessReceiveCompletion`: top-of-completion `CloseMode != Open` guard, `SocketGate.TryBorrow` + call-frame `+1` `_activeIoOps` (`0` `try/catch`), cold-path `_backpressureLock` pause/resume, `RemoteClosed` flush-on-FIN.
-   - `TrySend<TWriter>` (`allows ref struct`) & `SpanFrameWriter`: `_sendLock` serialization into `OutboundBipBuffer`, outside-lock `IssueSendLoop` via `SocketGate` (`0` `try/catch`, full-duplex!), `BytesTransferred <= 0` error guard, direct `_socketGate.RequestClose()` on flush drain (no `Socket.Shutdown()`).
+   - `RunReceiveLoop` + `ProcessReceiveCompletion`: top-of-completion `CloseMode != Open` guard, `SocketGate.TryBorrow` + call-frame `+1` `_activeIoOps` (isolated cold-path sync-throw boundary), cold-path `_backpressureLock` pause/resume with store-load fence, `RemoteClosed` flush-on-FIN.
+   - `TrySend<TWriter>` (`allows ref struct`) & `SpanFrameWriter`: `_sendLock` serialization into `OutboundBipBuffer`, outside-lock `IssueSendLoop` via `SocketGate` (isolated cold-path sync-throw boundary, full-duplex!), `BytesTransferred <= 0` error guard, `_socketGate.RequestClose(graceful: true)` on flush drain (`Socket.Shutdown(SocketShutdown.Send)` before `Dispose()`).
    - `Disconnect` (`Flushing → Aborted` reason overwrite for `FlushTimeout`/`TransportError`/`HostShutdown`), `DisconnectAfterFlush`, and `FinalizeSlot` (`OnDisconnected` with valid `ctx.Tag` / `TryGetTag`, then clear `Tag` and advance `_generation` before returning slot to `FreeSlotStack`).
 4. **Phase 3 Exit Gate (`SocketGateTests.cs`, `ConnectionLifecycleTests.cs`, `BackpressurePauseResumeTests.cs`):**
    - **`SocketGate` 16-Thread Hammer Test:** 1,000,000 concurrent `TryBorrow`/`Return`/`RequestClose` races verifying `Dispose` fires **exactly once**, zero borrows succeed after dispose, and zero disposes overlap active borrows.

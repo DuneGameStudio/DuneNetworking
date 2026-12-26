@@ -187,4 +187,60 @@ public sealed class TimeoutReaperTests
         await host.ShutdownAsync(TestContext.Current.CancellationToken);
         Assert.Equal(host.Table.RecvPool.AllocatedCount, host.Table.RecvPool.FreeCount);
     }
+
+    [Fact]
+    public async Task FlushingSlot_RejectsIdleAndPartialFrameTimeouts_UntilFlushCompletesOrFlushTimeoutFires()
+    {
+        var connectedTcs = new TaskCompletionSource<ConnectionHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbacks = new ReaperTestCallbacks
+        {
+            OnConnectedAction = ctx => connectedTcs.TrySetResult(ctx.Handle),
+        };
+
+        await using var host = new NetworkHost(new NetworkHostOptions
+        {
+            MaxConnections = 4,
+            ReaperInterval = TimeSpan.Zero,
+            PartialFrameTimeout = TimeSpan.FromMilliseconds(50),
+            IdleTimeout = TimeSpan.FromMilliseconds(50),
+            FlushCloseTimeout = TimeSpan.FromSeconds(5),
+            ReceiveBufferBytes = 65_536,
+            SendBufferBytes = 4 * 1024 * 1024,
+            MaxPayloadLength = 60_000,
+            SocketSendBufferBytes = 4_096,
+        }, callbacks);
+
+        TcpServerListener listener = host.StartListener(new IPEndPoint(IPAddress.Loopback, 0));
+        using var stalledClient = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            ReceiveBufferSize = 4_096,
+        };
+        await stalledClient.ConnectAsync(listener.BoundEndPoint, TestContext.Current.CancellationToken);
+
+        ConnectionHandle handle = await connectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        ConnectionSlot slot = host.Table.GetSlot(handle.SlotIndex);
+
+        byte[] chunk = new byte[50_000];
+        for (int i = 0; i < 64; i++)
+        {
+            if (host.TrySend(handle, chunk) != SendStatus.Queued)
+            {
+                break;
+            }
+        }
+
+        Assert.True(host.DisconnectAfterFlush(handle, DisconnectReason.LocalDisconnect));
+        Assert.Equal(CloseMode.Flushing, slot.CurrentCloseMode);
+
+        // Open-state timeouts racing into Disconnect while Flushing must be rejected.
+        Assert.False(slot.Disconnect(handle.Generation, DisconnectReason.IdleTimeout));
+        Assert.False(slot.Disconnect(handle.Generation, DisconnectReason.PartialFrameTimeout));
+        Assert.Equal(CloseMode.Flushing, slot.CurrentCloseMode);
+        Assert.False(callbacks.Disconnected.Task.IsCompleted);
+
+        // FlushTimeout IS permitted to abort Flushing.
+        Assert.True(slot.Disconnect(handle.Generation, DisconnectReason.FlushTimeout));
+        DisconnectReason reason = await callbacks.Disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(DisconnectReason.FlushTimeout, reason);
+    }
 }

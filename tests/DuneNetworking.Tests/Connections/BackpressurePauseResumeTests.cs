@@ -244,4 +244,99 @@ public sealed class BackpressurePauseResumeTests
             table.DisposeSlotPrimitives();
         }
     }
+
+    [Fact]
+    public async Task SlabRelease_Racing_ReceivePause_WithMaxInFlight1_NeverDeadlocksOrDropsFrames()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int PayloadSize = 1_000;
+        const int FramesPerIter = 24;
+
+        var options = new NetworkHostOptions
+        {
+            MaxConnections = 2,
+            PreAllocatedConnections = 1,
+            ReceiveBufferBytes = 4_096,
+            SendBufferBytes = 4_096,
+            MaxPayloadLength = 1_024,
+            MinReceiveTailBytes = 512,
+            MaxInFlightReceiveSlabs = 1,
+        }.ValidateAndNormalize();
+
+        byte[] batch = new byte[FramesPerIter * (2 + PayloadSize)];
+        for (int i = 0; i < FramesPerIter; i++)
+        {
+            int offset = i * (2 + PayloadSize);
+            batch[offset] = (byte)(PayloadSize & 0xFF);
+            batch[offset + 1] = (byte)(PayloadSize >> 8);
+            Array.Fill(batch, (byte)(i + 1), offset + 2, PayloadSize);
+        }
+
+        for (int iter = 0; iter < 50; iter++)
+        {
+            var queue = new ConcurrentQueue<FrameLease>();
+            using var signal = new SemaphoreSlim(0);
+            var allReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disconnected = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int received = 0;
+
+            var table = new ConnectionTable(options, new CapturingCallbacks(
+                (_, lease) =>
+                {
+                    queue.Enqueue(lease);
+                    signal.Release();
+                },
+                r => disconnected.TrySetResult(r)));
+
+            (Socket serverSock, Socket clientSock) = ConnectionLifecycleTests.CreateLoopbackPair();
+            using var consumerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            using (clientSock)
+            {
+                Assert.True(table.TryActivate(serverSock, null, out ConnectionHandle handle));
+
+                // Aggressive consumer thread disposes leases immediately on arrival to race PooledSlab.Release against pause.
+                Task consumer = Task.Run(async () =>
+                {
+                    while (!consumerCts.IsCancellationRequested)
+                    {
+                        if (!await signal.WaitAsync(10, consumerCts.Token).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
+                        while (queue.TryDequeue(out FrameLease lease))
+                        {
+                            int idx = Interlocked.Increment(ref received);
+                            byte expected = (byte)idx;
+                            Assert.Equal(PayloadSize, lease.Length);
+                            Assert.Equal(expected, lease.Payload[0]);
+                            lease.Dispose();
+
+                            if (idx >= FramesPerIter)
+                            {
+                                allReceived.TrySetResult();
+                                return;
+                            }
+                        }
+                    }
+                }, CancellationToken.None);
+
+                await clientSock.SendAsync(batch, SocketFlags.None, ct);
+                await allReceived.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await consumerCts.CancelAsync();
+                try { await consumer; } catch (OperationCanceledException) { }
+
+                table.Disconnect(handle, DisconnectReason.LocalDisconnect);
+            }
+
+            await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            table.MarkShuttingDown();
+            await table.WaitForAllSlotsDrainedAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(0, table.ActiveConnectionCount);
+            Assert.Equal(table.RecvPool.AllocatedCount, table.RecvPool.FreeCount);
+            Assert.Equal(table.SendPool.AllocatedCount, table.SendPool.FreeCount);
+            table.DisposeSlotPrimitives();
+        }
+    }
 }

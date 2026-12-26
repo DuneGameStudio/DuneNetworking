@@ -39,6 +39,7 @@ internal sealed class ConnectionSlot : IDisposable
     private int _activeIoOps;
     private int _outstandingSlabs;
     private int _isRecvPaused;
+    private bool _isRecvPausedOnPoolExhaustion;
     private int _requiredReceiveBytes;
     private long _lastRecvTicks;
     private long _partialFrameStartTicks;
@@ -120,9 +121,12 @@ internal sealed class ConnectionSlot : IDisposable
 
     internal void SetTag(uint generation, object? tag)
     {
-        if (Volatile.Read(ref _generation) == generation)
+        using (_sendLock.EnterScope())
         {
-            Volatile.Write(ref _tag, tag);
+            if (Volatile.Read(ref _generation) == generation)
+            {
+                Volatile.Write(ref _tag, tag);
+            }
         }
     }
 
@@ -155,40 +159,43 @@ internal sealed class ConnectionSlot : IDisposable
         return false;
     }
 
-    internal ConnectionHandle Activate(Socket socket, EndPoint? remoteEndPoint, PooledSlab recvSlab, PooledSlab sendSlab, object? initialTag)
+    internal bool Activate(Socket socket, EndPoint? remoteEndPoint, PooledSlab recvSlab, PooledSlab sendSlab, object? initialTag, out ConnectionHandle handle)
     {
         uint gen = _generation;
-        var handle = new ConnectionHandle(_slotIndex, gen);
         long now = Stopwatch.GetTimestamp();
         bool abortedOnShutdown = false;
 
         using (_sendLock.EnterScope())
         {
-            recvSlab.BindOwner(this, gen);
-            _socketGate.Reset(socket);
-            _receiveBuffer.Initialize(recvSlab, _options.MinReceiveTailBytes);
-            _sendBuffer.Initialize(sendSlab);
-            _remoteEndPoint = remoteEndPoint;
-            Volatile.Write(ref _tag, initialTag);
-            _sendInFlight = false;
-            _wasFlushing = false;
-            _pendingSendChunk = Memory<byte>.Empty;
-            _requiredReceiveBytes = _framer.HeaderSize;
-            Volatile.Write(ref _outstandingSlabs, 1);
-            Volatile.Write(ref _isRecvPaused, 0);
-            Volatile.Write(ref _lastRecvTicks, now);
-            Volatile.Write(ref _partialFrameStartTicks, 0L);
-            Volatile.Write(ref _flushDeadlineTicks, 0L);
-            Volatile.Write(ref _activeIoOps, 1);
-
             if (_table!.IsShuttingDown)
             {
-                _disconnectReason = DisconnectReason.HostShutdown;
-                Volatile.Write(ref _closeMode, (int)CloseMode.Aborted);
+                _disconnectReason = DisconnectReason.None;
+                Volatile.Write(ref _tag, null);
+                _remoteEndPoint = null;
+                Volatile.Write(ref _activeIoOps, 0);
+                Volatile.Write(ref _closeMode, (int)CloseMode.Closed);
+                _socketGate.MarkClosed();
                 abortedOnShutdown = true;
             }
             else
             {
+                recvSlab.BindOwner(this, gen);
+                _socketGate.Reset(socket);
+                _receiveBuffer.Initialize(recvSlab, _options.MinReceiveTailBytes);
+                _sendBuffer.Initialize(sendSlab);
+                _remoteEndPoint = remoteEndPoint;
+                Volatile.Write(ref _tag, initialTag);
+                _sendInFlight = false;
+                _wasFlushing = false;
+                _pendingSendChunk = Memory<byte>.Empty;
+                _requiredReceiveBytes = _framer.HeaderSize;
+                Volatile.Write(ref _outstandingSlabs, 1);
+                Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
+                Volatile.Write(ref _lastRecvTicks, now);
+                Volatile.Write(ref _partialFrameStartTicks, 0L);
+                Volatile.Write(ref _flushDeadlineTicks, 0L);
+                Volatile.Write(ref _activeIoOps, 1);
                 _disconnectReason = DisconnectReason.None;
                 Volatile.Write(ref _closeMode, (int)CloseMode.Open);
             }
@@ -196,11 +203,28 @@ internal sealed class ConnectionSlot : IDisposable
 
         if (abortedOnShutdown)
         {
-            _socketGate.RequestClose();
-            ReleaseIoOp();
-            return handle;
+            using (_backpressureLock.EnterScope())
+            {
+                uint next = _generation + 1;
+                if (next == 0)
+                {
+                    next = 1;
+                }
+
+                Volatile.Write(ref _generation, next);
+                Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
+                Volatile.Write(ref _outstandingSlabs, 0);
+            }
+
+            recvSlab.Release();
+            sendSlab.Release();
+            _table!.OnSlotFinalized(_slotIndex);
+            handle = ConnectionHandle.Invalid;
+            return false;
         }
 
+        handle = new ConnectionHandle(_slotIndex, gen);
         var ctx = new ConnectionContext(this, handle, remoteEndPoint);
         bool connectedOk = false;
         try
@@ -226,7 +250,7 @@ internal sealed class ConnectionSlot : IDisposable
             ReleaseIoOp();
         }
 
-        return handle;
+        return true;
     }
 
     internal SendStatus TrySend<TWriter>(uint generation, int maxPayloadLength, ref TWriter writer)
@@ -305,6 +329,12 @@ internal sealed class ConnectionSlot : IDisposable
 
             CloseMode mode = (CloseMode)_closeMode;
             if (mode is CloseMode.Closed or CloseMode.Aborted)
+            {
+                return false;
+            }
+
+            if (mode == CloseMode.Flushing &&
+                reason is DisconnectReason.PartialFrameTimeout or DisconnectReason.IdleTimeout)
             {
                 return false;
             }
@@ -414,6 +444,7 @@ internal sealed class ConnectionSlot : IDisposable
                 CurrentCloseMode == CloseMode.Open)
             {
                 Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
                 shouldResume = true;
             }
         }
@@ -447,9 +478,11 @@ internal sealed class ConnectionSlot : IDisposable
 
             if (Volatile.Read(ref _isRecvPaused) != 0 &&
                 CurrentCloseMode == CloseMode.Open &&
-                (_receiveBuffer.CurrentSlab?.RefCount == 1 || Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs))
+                (_receiveBuffer.CurrentSlab?.RefCount == 1 ||
+                    (!_isRecvPausedOnPoolExhaustion && Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs)))
             {
                 Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
                 shouldResume = true;
             }
         }
@@ -485,6 +518,7 @@ internal sealed class ConnectionSlot : IDisposable
             if (Volatile.Read(ref _isRecvPaused) != 0)
             {
                 Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
                 released = true;
             }
         }
@@ -586,19 +620,27 @@ internal sealed class ConnectionSlot : IDisposable
 
             using (_backpressureLock.EnterScope())
             {
+                // Publish paused BEFORE inspecting close mode, ref-count, or slab counts (store-load fence against PooledSlab.Release).
+                Interlocked.Exchange(ref _isRecvPaused, 1);
+
                 if (CurrentCloseMode != CloseMode.Open)
                 {
+                    Volatile.Write(ref _isRecvPaused, 0);
+                    _isRecvPausedOnPoolExhaustion = false;
                     shouldAbortExit = true;
                 }
                 else if (_receiveBuffer.CurrentSlab?.RefCount == 1 ||
-                    (!poolExhausted && Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs))
+                    (Volatile.Read(ref _outstandingSlabs) < _options.MaxInFlightReceiveSlabs &&
+                        (!poolExhausted || _table!.RecvPool.FreeCount > 0)))
                 {
+                    Volatile.Write(ref _isRecvPaused, 0);
+                    _isRecvPausedOnPoolExhaustion = false;
                     shouldRetry = true;
                 }
                 else
                 {
+                    _isRecvPausedOnPoolExhaustion = poolExhausted;
                     Volatile.Write(ref _partialFrameStartTicks, 0L);
-                    Volatile.Write(ref _isRecvPaused, 1);
                 }
             }
 
@@ -945,6 +987,7 @@ internal sealed class ConnectionSlot : IDisposable
 
                 Volatile.Write(ref _generation, next);
                 Volatile.Write(ref _isRecvPaused, 0);
+                _isRecvPausedOnPoolExhaustion = false;
                 Volatile.Write(ref _outstandingSlabs, 0);
             }
 

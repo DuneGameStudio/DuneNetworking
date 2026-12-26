@@ -100,6 +100,11 @@ public sealed class NetworkHostOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { SocketReceiveBufferBytes = -1 }.ValidateAndNormalize());
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { SocketSendBufferBytes = -1 }.ValidateAndNormalize());
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { ReaperInterval = TimeSpan.FromMilliseconds(-1) }.ValidateAndNormalize());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { ReaperInterval = TimeSpan.FromMilliseconds(uint.MaxValue) }.ValidateAndNormalize());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { ReaperInterval = TimeSpan.MaxValue }.ValidateAndNormalize());
+        Assert.Equal(
+            TimeSpan.FromMilliseconds(uint.MaxValue - 1L),
+            new NetworkHostOptions { ReaperInterval = TimeSpan.FromMilliseconds(uint.MaxValue - 1L) }.ValidateAndNormalize().ReaperInterval);
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { PartialFrameTimeout = TimeSpan.FromMilliseconds(-1) }.ValidateAndNormalize());
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { IdleTimeout = TimeSpan.FromMilliseconds(-1) }.ValidateAndNormalize());
         Assert.Throws<ArgumentOutOfRangeException>(() => new NetworkHostOptions { FlushCloseTimeout = TimeSpan.Zero }.ValidateAndNormalize());

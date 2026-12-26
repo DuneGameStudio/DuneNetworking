@@ -89,7 +89,12 @@ internal sealed class ConnectionTable
         }
 
         UpdateHighWater(slotIndex);
-        handle = slot.Activate(socket, remoteEndPoint, recvSlab!, sendSlab!, initialTag);
+        if (!slot.Activate(socket, remoteEndPoint, recvSlab!, sendSlab!, initialTag, out handle))
+        {
+            handle = ConnectionHandle.Invalid;
+            return false;
+        }
+
         return true;
     }
 
